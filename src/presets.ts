@@ -21,7 +21,7 @@ export function hueToColorScheme(hue: number): { bg: string; accent: string; glo
   };
 }
 
-function emptyDrumStep(): DrumStep {
+export function emptyDrumStep(): DrumStep {
   return { active: false, velocity: 0.7, accent: false };
 }
 
@@ -305,6 +305,7 @@ export const PRESETS: PresetDefinition[] = [
       })(),
       melodyTrack: (() => {
         const m = emptyMelodyTrack();
+        m.volume = 0.55; // the drums are sparse here, so the organ sits back
         // Organ chord progression — open voicings, i → III → VI → VII (resolves upward)
         setChord(m, 0, [36, 43, 48], { velocity: 0.65, slide: true });
         setTie(m, 1);

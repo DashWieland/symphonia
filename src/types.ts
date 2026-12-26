@@ -24,13 +24,15 @@ export interface MelodyStep {
 
 export interface DrumTrack {
   name: string;
-  steps: DrumStep[];
+  steps: DrumStep[]; // the ring: its length is how many steps there are, whatever the other tracks have
+  spare?: DrumStep[]; // steps cut off by shortening the ring, put back when it grows
   muted: boolean;
   volume: number; // 0-1
 }
 
 export interface MelodyTrack {
   steps: MelodyStep[];
+  spare?: MelodyStep[];
   muted: boolean;
   volume: number; // 0-1
   octave: number; // -2 to +2 offset
@@ -48,7 +50,7 @@ export const SYNTH_MODE_NAMES: Record<SynthMode, string> = {
 export interface PatternState {
   tempo: number; // BPM
   swing: number; // 0-1
-  stepsPerBar: number; // 16
+  stepsPerBar: number; // 16. Tracks may be shorter: see rings.ts
   bars: number; // 1-8
   currentBar: number;
   drumTracks: DrumTrack[];

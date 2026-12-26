@@ -1,8 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import type { PatternState } from "./types";
-import { DRUM_VOICES } from "./types";
 import { engine } from "./audio-context";
-import { midiToFreq } from "./helpers";
+import { scheduleStep, stepSeconds, swingFraction } from "./schedule";
 
 const SCHEDULE_AHEAD_TIME = 0.1; // seconds to schedule ahead
 const LOOKAHEAD_MS = 25; // how often to check (ms)
@@ -27,7 +26,7 @@ export function useSequencer(
   const patternRef = useRef(pattern);
   const isPlayingRef = useRef(false);
   const stepRef = useRef(-1);
-  const nextStepTimeRef = useRef(0);
+  const gridTimeRef = useRef(0); // when the next step falls on the straight grid, before swing
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const beatPulseRef = useRef(0);
   const rafRef = useRef<number | null>(null);
@@ -38,67 +37,18 @@ export function useSequencer(
     patternRef.current = pattern;
   }, [pattern]);
 
-  const scheduleStep = useCallback((step: number, time: number) => {
-    const p = patternRef.current;
-    const surreal = p.surreal;
-
-    // Surreal rhythm effects:
-    // Digital Corruption → probabilistic drum ghost notes (skip hits randomly)
-    const ghostProb = surreal.digitalCorruption * 0.25; // up to 25% chance to ghost a hit
-    // Cosmic Dread → micro-timing drift (subtle humanization, ±ms)
-    const driftRange = surreal.cosmicDread * 0.012; // up to ±12ms of drift
-
-    // Play drum sounds at the precise scheduled time
-    for (let t = 0; t < p.drumTracks.length; t++) {
-      const track = p.drumTracks[t];
-      if (!track || track.muted) continue;
-      const drumStep = step % track.steps.length;
-      const s = track.steps[drumStep];
-      if (!s || !s.active) continue;
-      // Digital corruption: randomly ghost (skip) drum hits
-      if (ghostProb > 0 && Math.random() < ghostProb) continue;
-      const voice = DRUM_VOICES[t];
-      if (voice) {
-        // Cosmic dread: micro-timing drift for each hit (clamped to never go negative)
-        const drift = driftRange > 0 ? (Math.random() - 0.5) * driftRange : 0;
-        engine.playDrum(voice.voice, s.velocity * track.volume, s.accent, Math.max(0, time + drift));
-      }
-    }
-
-    // Play melody at the precise scheduled time
-    if (!p.melodyTrack.muted) {
-      const melStep = p.melodyTrack.steps[step];
-      if (melStep && melStep.active && !melStep.tie) {
-        const notesToPlay = melStep.notes;
-        if (notesToPlay.length > 0) {
-          let tiedSteps = 0;
-          for (let j = 1; j < p.stepsPerBar; j++) {
-            const idx = (step + j) % p.stepsPerBar;
-            const nextStep = p.melodyTrack.steps[idx];
-            if (nextStep && nextStep.active && nextStep.tie) {
-              tiedSteps++;
-            } else {
-              break;
-            }
-          }
-          const stepDuration = 60 / p.tempo / 4;
-          const totalDuration = stepDuration * (1 + tiedSteps) * 0.9;
-          const freqs = notesToPlay.map(midiToFreq);
-          engine.playNotes(freqs, totalDuration, melStep.velocity * p.melodyTrack.volume, melStep.slide, time, p.synthMode);
-        }
-      }
-    }
-  }, []);
-
   const scheduler = useCallback(() => {
     if (!isPlayingRef.current) return;
     const p = patternRef.current;
 
-    while (nextStepTimeRef.current < engine.currentTime + SCHEDULE_AHEAD_TIME) {
-      const step = (stepRef.current + 1) % p.stepsPerBar;
+    while (true) {
+      const step = stepRef.current + 1; // never wraps: each ring wraps it at its own length
+      const stepLength = stepSeconds(p);
+      const time = gridTimeRef.current + swingFraction(p, step) * stepLength;
+      if (time >= engine.currentTime + SCHEDULE_AHEAD_TIME) break;
       stepRef.current = step;
 
-      scheduleStep(step, nextStepTimeRef.current);
+      scheduleStep(engine, p, step, time);
 
       // Batch visual updates to animation frame rate to avoid per-step re-renders
       const pulse = step % 4 === 0 ? 1 : 0.3;
@@ -112,15 +62,9 @@ export function useSequencer(
         });
       }
 
-      // Advance to next step time with swing
-      // Swing delays odd steps: lengthen the interval FROM even TO odd (step%2===0 → next is odd)
-      // Visceral Tension modulates swing: high tension = tighter (less swing), low = looser
-      const baseInterval = 60 / p.tempo / 4;
-      const tensionSwingMod = 1 - p.surreal.visceralTension * 0.4; // 1.0 at 0 tension, 0.6 at max
-      const swingOffset = step % 2 === 0 ? p.swing * baseInterval * 0.33 * tensionSwingMod : 0;
-      nextStepTimeRef.current += baseInterval + swingOffset;
+      gridTimeRef.current += stepLength;
     }
-  }, [scheduleStep]);
+  }, []);
 
   const handlePlay = useCallback(async () => {
     await engine.init();
@@ -129,8 +73,9 @@ export function useSequencer(
     engine.setMasterVolume(patternRef.current.masterVolume);
     isPlayingRef.current = true;
     stepRef.current = -1;
-    nextStepTimeRef.current = engine.currentTime;
+    gridTimeRef.current = engine.currentTime + 0.05; // the first check comes 25ms from now; don't start late
     setIsPlaying(true);
+    if (timerRef.current) clearInterval(timerRef.current); // play pressed twice before audio woke up
     timerRef.current = setInterval(scheduler, LOOKAHEAD_MS);
     console.log("Sequencer: playback started, tempo:", patternRef.current.tempo);
   }, [scheduler]);

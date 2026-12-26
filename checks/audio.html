@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<meta charset="utf-8"><title>Symphonia audio checks</title>
+<style>body{background:#0f0e0c;color:#e8e0d0;font:14px/1.6 monospace;padding:24px}.fail{color:#e08a6a}</style>
+<!-- Open /checks/audio.html on the dev server. Renders through the real engine, silently. Not part of the build. -->
+<h1>Audio checks</h1><pre id="out">Rendering…</pre>
+<script type="module">
+import { AudioEngine } from "/src/audio-engine.ts";
+import { PRESETS, applyPreset } from "/src/presets.ts";
+import { renderLoop } from "/src/export-utils.ts";
+import { changeRing, resizeRing } from "/src/rings.ts";
+import { exportSteps, stepSeconds } from "/src/schedule.ts";
+import { midiToFreq } from "/src/helpers.ts";
+
+const RATE = 44100, AT = 0.5;
+const results = [];
+const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail });
+const db = v => 20 * Math.log10(Math.max(v, 1e-9));
+const peak = (d, from, to) => { let p = 0; for (let i = Math.max(0, Math.round(from * RATE)); i < Math.min(d.length, to * RATE); i++) p = Math.max(p, Math.abs(d[i])); return p; };
+
+// One dry note, no reverb or echo, so its own length can be measured
+async function note({ surreal, freqs = [220], duration = 0.1125, mode = "subtractive", glideTo = null }) {
+  const ctx = new OfflineAudioContext(2, Math.ceil((AT + duration + 1) * RATE), RATE);
+  const engine = new AudioEngine();
+  await engine.init(ctx);
+  engine.updateSurrealParams(surreal);
+  engine.reverbGain.disconnect(); engine.delayGain.disconnect();
+  engine.random = () => 1; // no glitches
+  engine.playNotes(freqs, duration, 0.7, glideTo, AT, mode);
+  return (await ctx.startRendering()).getChannelData(0);
+}
+
+// Every melody note in every preset
+let total = 0; const hanging = [], late = [];
+for (const { name } of PRESETS) {
+  const p = applyPreset(name), steps = p.melodyTrack.steps;
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (!s.active || s.tie || !s.notes.length) continue;
+    let length = 1; while (length < 16 && steps[(i + length) % 16].active && steps[(i + length) % 16].tie) length++;
+    const duration = stepSeconds(p) * length * 0.9;
+    const d = await note({ surreal: p.surreal, freqs: s.notes.map(midiToFreq), duration, mode: p.synthMode });
+    const top = peak(d, AT, AT + duration + 1);
+    total++;
+    if (db(peak(d, AT + duration + 0.15, 99)) - db(top) > -30) hanging.push(`${name} ${i + 1}`);
+    if (db(peak(d, AT, AT + duration * 0.6)) - db(top) < -3) late.push(`${name} ${i + 1}`);
+  }
+}
+check("Preset notes have faded 150ms after their written end", !hanging.length, `${hanging.length} of ${total} hang ${hanging}`);
+check("Preset notes peak in the first 60% of their length", !late.length, `${late.length} of ${total} late ${late}`);
+
+const moods = v => ({ grotesqueness: v, institutionalDecay: v, digitalCorruption: v, visceralTension: v, cosmicDread: v });
+const extremes = [];
+for (const mode of ["subtractive", "fm", "pluck"]) for (const v of [0, 0.5, 1]) for (const duration of [0.045, 0.45, 2]) {
+  const d = await note({ surreal: moods(v), duration, mode });
+  if (db(peak(d, AT + duration + 0.15, 99)) - db(peak(d, AT, 99)) > -30) extremes.push(`${mode} ${v} ${duration}s`);
+}
+check("The same holds for every voice, at every mood extreme, short and long", !extremes.length, extremes.join(", ") || "27 cases");
+
+const quiet = await note({ surreal: moods(1) });
+check("Silence before a note is truly silent", peak(quiet, 0, AT) === 0, `peak ${peak(quiet, 0, AT)}`);
+
+const slid = await note({ surreal: moods(0), freqs: [220], glideTo: [330], duration: 1 });
+const period = at => { const from = Math.round(at * RATE), n = 1500; let best = 0, lag = 0; for (let l = 80; l < 260; l++) { let sum = 0; for (let i = 0; i < n; i++) sum += slid[from + i] * slid[from + i + l]; if (sum > best) { best = sum; lag = l; } } return RATE / lag; };
+const [before, after] = [period(AT + 0.3), period(AT + 0.98)];
+check("A slide moves the pitch to the next note", Math.abs(before - 220) < 6 && Math.abs(after - 330) < 12, `${before.toFixed(0)}Hz to ${after.toFixed(0)}Hz`);
+
+for (const { name } of PRESETS.filter(p => p.name !== "Blank Canvas")) for (const swing of [0, 1]) {
+  const p = { ...applyPreset(name), swing };
+  const { samples } = await renderLoop(p, 2);
+  const frames = samples.length / 4;
+  // Loudness of every 10ms, first loop against second.
+  const slices = Math.floor(frames / 441), top = samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  const level = (loop, slice) => { let sum = 0; for (let i = 0; i < 882; i++) sum += samples[(loop * frames + slice * 441) * 2 + i] ** 2; return db(Math.sqrt(sum / 882)); };
+  let difference = 0;
+  for (let i = 0; i < slices; i++) if (level(0, i) > -45) difference = Math.max(difference, Math.abs(level(0, i) - level(1, i)));
+  const single = (await renderLoop(p)).samples.length / 2;
+  check(`${name}, swing ${swing * 100}%: export is one loop long and repeats itself`, single === Math.round(exportSteps(p) * stepSeconds(p) * RATE) && difference < 0.5 && top <= 1,
+    `${(single / RATE).toFixed(3)}s, loudness differs by at most ${difference.toFixed(1)}dB between loops, peak ${db(top).toFixed(1)}dB`);
+}
+
+for (const mood of [0.2, 1]) { // Rings of 8, 12 and 7 steps: 21 bars before they meet
+  let p = { ...applyPreset("Corrupted Nostalgia"), tempo: 160, surreal: moods(mood) };
+  p = changeRing(changeRing(p, 0, r => resizeRing(r, 12)), 2, r => resizeRing(r, 7));
+  const started = performance.now();
+  const { samples } = await renderLoop(p, 2);
+  const seconds = (performance.now() - started) / 1000, frames = samples.length / 4;
+  const level = (loop, slice) => { let sum = 0; for (let i = 0; i < 882; i++) sum += samples[(loop * frames + slice * 441) * 2 + i] ** 2; return db(Math.sqrt(sum / 882)); };
+  // All but the most extreme 0.1% of moments: a loop this long has thousands, and single 10ms ones can differ a little
+  const differences = Array.from({ length: Math.floor(frames / 441) }, (_, i) => level(0, i) > -45 ? Math.abs(level(0, i) - level(1, i)) : 0).sort((a, b) => a - b);
+  const difference = differences[Math.floor(differences.length * 0.999)];
+  check(`Uneven rings, moods at ${mood * 100}%: the export runs until they meet and repeats itself`, exportSteps(p) === 336 && Math.abs(frames / RATE - 336 * stepSeconds(p)) < 0.001 && difference < 0.5 && differences.at(-1) < 1.5,
+    `${(frames / RATE).toFixed(1)}s, loudness differs by at most ${difference.toFixed(1)}dB between loops (${differences.at(-1).toFixed(1)}dB in its worst 10ms), two loops rendered in ${seconds.toFixed(0)}s`);
+}
+
+{ // One dry rim click on beat one shows where the file really starts
+  const p = applyPreset("Blank Canvas");
+  p.surreal = moods(0); p.drumTracks[5].steps[0] = { active: true, velocity: 1, accent: true };
+  p.drumTracks[5].steps.push(...Array.from({ length: 16 - p.drumTracks[5].steps.length }, () => ({ active: false, velocity: 0.7, accent: false })));
+  const { samples } = await renderLoop(p);
+  let top = 0; for (let i = 0; i < 2000; i++) top = Math.max(top, Math.abs(samples[i * 2]));
+  let onset = 0; while (Math.abs(samples[onset * 2]) < top * 0.3) onset++;
+  let early = 0; for (let i = samples.length - 100; i < samples.length; i++) early = Math.max(early, Math.abs(samples[i]));
+  check("Beat one starts the export, with nothing cut off before it", onset < RATE * 0.001 && early < top * 0.1, `${(onset / RATE * 1000).toFixed(2)}ms in, ${(db(early) - db(top)).toFixed(0)}dB just before`);
+}
+
+document.getElementById("out").innerHTML = results.map(r => `<span class="${r.ok ? "" : "fail"}">${r.ok ? "ok  " : "FAIL"} ${r.name}\n       ${r.detail}</span>`).join("\n");
+window.results = results;
+</script>
