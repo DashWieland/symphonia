@@ -105,7 +105,7 @@ The 5 "emotional" parameters (0–1 range) map to real synthesis values:
 | `grotesqueness` | detune, harmonic spread, waveform, drums of random size and longer tails | wave folder, vowel filters | extra hits, dissonant extra notes, up to half the time |
 | `institutionalDecay` | filter cutoff, longer drum tails | tape wobble, bit crusher, chewed-tape dips, dull top, thin bottom. No hiss: Dash dislikes it | worn, uneven velocities |
 | `digitalCorruption` | pitch glitches | ring modulator | misread steps, stutters, dropped hits, wrong drums, octave jumps. Never on beat one, rarely on the other beats |
-| `visceralTension` | sharp attacks, short dry drums, heavier compression; drums and notes pulled up in pitch | slide whistle that climbs to the root, highpass | rolls in twos then fours, clipped notes |
+| `visceralTension` | sharp attacks, short dry drums, heavier compression; drums and notes pulled up in pitch | highpass that climbs through the bar. No slide whistle: Dash had it removed | rolls in twos then fours, clipped notes |
 | `cosmicDread` | reverb, delay feedback (max 0.6, darker each time), low drums, notes that sink | drone, dull top | drifting hits |
 
 Tension's idea is the wind-up: every bar climbs and lets go on beat one, the same way each time, with no dice. The slider sets how early it starts (`windAt` in `schedule.ts`) and how far it goes.
@@ -125,7 +125,7 @@ Push to `main` → Vercel auto-deploys. No staging environment. Check the Vercel
 - Swing delays off-steps inside the grid. Never add it to the running clock, or it changes the tempo
 - Set an oscillator's `frequency.value` as well as scheduling it: Chrome can start a hit at the default 440Hz otherwise. FM carriers start 4ms early for a similar reason
 - Don't restart a ramp on a running oscillator's frequency every step (`setTargetAtTime`), even to the same value: Chrome loses a little phase each time and exported loops stop repeating. Use `setValueAtTime`
-- Anything that sounds between notes (drone, whistle) goes through the rack's `bed` gate, or it carries on after stop
+- Anything that sounds between notes (the drone) goes through the rack's `bed` gate, or it carries on after stop
 - After editing engine files, restart the dev server before driving the engine from the console. Vite can otherwise serve the page and the console two separate engines
 - Export adds notes a bar ahead by pausing the render. Scheduling a long loop all at once makes it many times slower, since every waiting note costs time
 - LFO modulation must pick up current base values each cycle or it overwrites user changes

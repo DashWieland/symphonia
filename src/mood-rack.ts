@@ -6,8 +6,7 @@ import type { SurrealParams } from "./types";
 //   drums ──► fold ─► mouth ─┐
 //   melody ─► fold ─► mouth ─┴► ring ─► crush ─► tape ─► tone ─► squeeze ─► trim ─► output
 //             └ Grotesque ┘   Corruption  └──── Decay ────┘       Tension
-//   drone (Dread) and slide whistle (Tension) join before the trim,
-//   and only sound while steps are being played.
+//   the drone (Dread) joins before the trim, and only sounds while steps are being played.
 
 /** Delay through the tape path at rest, in seconds. Wow and flutter swing around it. */
 export const TAPE_SECONDS = 0.0065;
@@ -24,7 +23,7 @@ const ADDED_DB: Record<keyof SurrealParams, [db: number, power: number]> = {
   grotesqueness: [3.3, 1],
   institutionalDecay: [-5, 2.5],
   digitalCorruption: [-1.5, 1],
-  visceralTension: [8, 1],
+  visceralTension: [4.7, 0.5],
   cosmicDread: [3, 3],
 };
 
@@ -54,11 +53,8 @@ export class MoodRack {
   private readonly squeeze: BiquadFilterNode; // takes the low end away as the bar winds up
   private readonly drone: GainNode;
   private readonly droneTone: BiquadFilterNode;
-  private readonly whistle: GainNode;
   private readonly bed: GainNode; // opens while steps play, so nothing drones on after stop
-  private readonly whistleGate: GainNode;
   private readonly droneOscs: OscillatorNode[];
-  private whistleOsc: OscillatorNode | null = null; // a new one each bar, so every bar and every export pass is the same
   private readonly cycles: { osc: OscillatorNode; hz: number }[] = [];
   private readonly crushCurves = new Map<number, Float32Array<ArrayBuffer>>();
   private bits = 16;
@@ -135,11 +131,6 @@ export class MoodRack {
     this.droneOscs = [running("sawtooth", 32), running("sawtooth", 32), running("sine", 48)];
     this.droneOscs.forEach(osc => osc.connect(this.droneTone));
     this.droneTone.connect(this.drone).connect(this.bed);
-
-    // Tension: a slide whistle
-    this.whistle = gain(0);
-    this.whistleGate = gain(0);
-    this.whistleGate.connect(this.whistle).connect(this.bed);
   }
 
   /** Set every effect from the moods. Safe to call many times a second. */
@@ -175,7 +166,6 @@ export class MoodRack {
 
     to(this.drone.gain, z ** 1.5 * 0.12, 0.3);
     to(this.droneTone.frequency, 70 + z * 160, 0.3);
-    to(this.whistle.gain, Math.min(1, n * 4) * (0.045 + n * 0.02), 0.1); // there from the first tenth
 
     // Moods overlap, so together they add less than the sum of what each adds alone
     const effects = (Object.keys(ADDED_DB) as (keyof SurrealParams)[])
@@ -188,37 +178,16 @@ export class MoodRack {
   /** Keep the background sounds going for one more step. `wind` is how wound up Tension is right now
    *  and `chewed` how far the tape dips on this step, both 0 to 1. */
   step(time: number, seconds: number, step: number, wind: number, rootHz: number, chewed: number) {
-    const hold = (gate: AudioParam, value: number) => {
-      gate.cancelScheduledValues(time); // the previous step's fade-out, which this step replaces
-      gate.setTargetAtTime(value, time, value ? seconds / 3 : 0.01);
-      gate.setTargetAtTime(0, time + seconds * 1.6, 0.05);
-    };
-    hold(this.bed.gain, 1);
+    this.bed.gain.cancelScheduledValues(time); // the previous step's fade-out, which this step replaces
+    this.bed.gain.setTargetAtTime(1, time, seconds / 3);
+    this.bed.gain.setTargetAtTime(0, time + seconds * 1.6, 0.05);
     this.chewed.gain.setTargetAtTime(1 - chewed, time, 0.015);
-    // Tension: a whistle climbs to the root and lets go on beat one
-    const letGo = wind === 0;
-    hold(this.whistleGate.gain, letGo ? 0 : 0.2 + wind * 0.8);
-    let top = rootHz;
-    while (top < 1000) top *= 2;
-    const pitch = top * 2 ** ((wind - 1) * (0.6 + this.tension * 1.4));
-    if (letGo) {
-      this.whistleOsc?.stop(time + 0.1);
-      this.whistleOsc = null;
-    } else if (!this.whistleOsc) {
-      this.whistleOsc = this.ctx.createOscillator();
-      this.whistleOsc.frequency.value = pitch;
-      this.whistleOsc.connect(this.whistleGate);
-      this.whistleOsc.start(time);
-    } else {
-      this.whistleOsc.frequency.setTargetAtTime(pitch, time, seconds / 2);
-    }
-
     // The drums speak too, a different vowel on every step
     const vowel = VOWELS[step * 2 % VOWELS.length] ?? VOWELS[0];
     this.drumMouth.forEach((f, i) => f.frequency.setTargetAtTime(vowel[i]!, time, 0.01));
 
-    // Everything thins out as it winds up, and the bottom drops back in on beat one
-    this.squeeze.frequency.setTargetAtTime(this.floor + this.tension * wind ** 1.5 * 1100, time, letGo ? 0.002 : seconds / 3);
+    // Tension: everything thins out as it winds up, and the bottom drops back in on beat one
+    this.squeeze.frequency.setTargetAtTime(this.floor + this.tension * wind ** 1.5 * 1100, time, wind === 0 ? 0.002 : seconds / 3);
     this.squeeze.Q.setTargetAtTime(0.7 + this.tension * wind * 2, time, 0.02);
 
     let low = rootHz;
