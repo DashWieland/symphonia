@@ -22,6 +22,22 @@ export function quantizeToScale(note: number, rootNote: number, scaleIntervals: 
   return rootNote + octave * 12 + closest;
 }
 
+/** Move a chord so its first note becomes `first`, keeping its shape in scale steps. */
+export function transposeInScale(notes: number[], first: number, rootNote: number, scaleIntervals: number[]): number[] {
+  const size = scaleIntervals.length;
+  const degree = (note: number) => {
+    const inScale = quantizeToScale(note, rootNote, scaleIntervals) - rootNote;
+    return Math.floor(inScale / 12) * size + scaleIntervals.indexOf(((inScale % 12) + 12) % 12);
+  };
+  const pitch = (d: number) => rootNote + Math.floor(d / size) * 12 + scaleIntervals[((d % size) + size) % size]!;
+  const shift = degree(first) - degree(notes[0] ?? first);
+  return notes.map((note, i) => {
+    if (i === 0) return first;
+    const d = degree(note);
+    return pitch(d + shift) + (note - pitch(d)); // a note between scale steps stays between them
+  });
+}
+
 // Build a chord from a root note using scale-aware intervals
 export function buildChord(root: number, chordType: ChordType, rootNote: number, scaleIntervals: number[]): number[] {
   const intervals = CHORD_INTERVALS[chordType];
@@ -114,136 +130,13 @@ export function generateArp(
   return steps;
 }
 
-// ──────────────────────────────────────────────
-// Euclidean rhythm (Bjorklund/Bresenham)
-// ──────────────────────────────────────────────
-export function euclideanRhythm(hits: number, steps: number): boolean[] {
-  if (hits >= steps) return Array(steps).fill(true);
-  if (hits <= 0) return Array(steps).fill(false);
-  const pattern: boolean[] = [];
-  let bucket = 0;
-  for (let i = 0; i < steps; i++) {
-    bucket += hits;
-    if (bucket >= steps) {
-      bucket -= steps;
-      pattern.push(true);
-    } else {
-      pattern.push(false);
-    }
-  }
-  return pattern;
-}
-
-// Seeded random for deterministic flower shapes
+// Seeded random, so exported glitches repeat
 export function seededRandom(seed: number): () => number {
   let s = seed;
   return () => {
     s = (s * 16807 + 0) % 2147483647;
     return (s - 1) / 2147483646;
   };
-}
-
-// Generate latent pitches via seeded scale walk
-export function generateLatentPitches(seed: number, rootNote: number, scale: string, count: number): number[] {
-  const rand = seededRandom(seed);
-  const scaleInts = SCALES[scale] ?? SCALES.chromatic!;
-  const pitches: number[] = [];
-  let current = rootNote;
-
-  for (let i = 0; i < count; i++) {
-    const jump = Math.floor(rand() * 3) - 1; // -1, 0, +1 scale degrees
-    const noteInOctave = ((current - rootNote) % 12 + 12) % 12;
-    const currentDeg = scaleInts.indexOf(noteInOctave);
-    if (currentDeg >= 0) {
-      let newDeg = currentDeg + jump;
-      let octShift = 0;
-      if (newDeg >= scaleInts.length) { newDeg -= scaleInts.length; octShift = 12; }
-      if (newDeg < 0) { newDeg += scaleInts.length; octShift = -12; }
-      current = rootNote + Math.floor((current - rootNote) / 12) * 12 + (scaleInts[newDeg] ?? 0) + octShift;
-      current = Math.max(rootNote, Math.min(rootNote + 24, current));
-    }
-    pitches.push(current);
-  }
-  return pitches;
-}
-
-// Apply Euclidean rhythm + growth to produce melody steps
-export function applyEuclideanToPattern(
-  rootNote: number,
-  scale: string,
-  stepsPerBar: number,
-  hits: number,
-  rotation: number,
-  growth: number,
-  latentPitches: number[],
-): MelodyStep[] {
-  const rhythm = euclideanRhythm(hits, stepsPerBar);
-  // Apply rotation (shift right)
-  const rot = ((rotation % stepsPerBar) + stepsPerBar) % stepsPerBar;
-  const rotated = rot > 0
-    ? [...rhythm.slice(rhythm.length - rot), ...rhythm.slice(0, rhythm.length - rot)]
-    : rhythm;
-
-  const scaleInts = SCALES[scale] ?? SCALES.chromatic!;
-  const steps: MelodyStep[] = [];
-
-  // First pass: place spores at Euclidean positions
-  for (let i = 0; i < stepsPerBar; i++) {
-    if (rotated[i]) {
-      steps.push({
-        active: true,
-        notes: [latentPitches[i] ?? rootNote],
-        velocity: 0.7,
-        slide: false,
-        tie: false,
-      });
-    } else {
-      steps.push({ active: false, notes: [], velocity: 0.5, slide: false, tie: false });
-    }
-  }
-
-  // Second pass: growth fills gaps between spores
-  if (growth > 0) {
-    for (let i = 0; i < stepsPerBar; i++) {
-      if (steps[i]!.active) continue;
-
-      // Find nearest spore before and after (circular)
-      let prevI = -1, nextI = -1;
-      for (let j = 1; j < stepsPerBar; j++) {
-        const idx = (i - j + stepsPerBar) % stepsPerBar;
-        if (steps[idx]!.active) { prevI = idx; break; }
-      }
-      for (let j = 1; j < stepsPerBar; j++) {
-        const idx = (i + j) % stepsPerBar;
-        if (steps[idx]!.active) { nextI = idx; break; }
-      }
-      if (prevI < 0 || nextI < 0) continue;
-
-      const distPrev = (i - prevI + stepsPerBar) % stepsPerBar;
-      const distNext = (nextI - i + stepsPerBar) % stepsPerBar;
-      const gapSize = distPrev + distNext;
-      const minDist = Math.min(distPrev, distNext);
-      const maxReach = Math.ceil(growth * gapSize / 2);
-
-      if (minDist <= maxReach) {
-        const t = distPrev / gapSize;
-        const prevNote = steps[prevI]!.notes[0] ?? rootNote;
-        const nextNote = steps[nextI]!.notes[0] ?? rootNote;
-        const interpolated = Math.round(prevNote + (nextNote - prevNote) * t);
-        const quantized = quantizeToScale(interpolated, rootNote, scaleInts);
-
-        steps[i] = {
-          active: true,
-          notes: [quantized],
-          velocity: 0.3 + growth * 0.15,
-          slide: true,
-          tie: false,
-        };
-      }
-    }
-  }
-
-  return steps;
 }
 
 // Pitch class to hue (12-stop color wheel)

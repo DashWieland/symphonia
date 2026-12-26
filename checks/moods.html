@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<meta charset="utf-8"><title>Symphonia mood checks</title>
+<style>body{background:#0f0e0c;color:#e8e0d0;font:14px/1.6 monospace;padding:24px}.fail{color:#e08a6a}</style>
+<!-- Open /checks/moods.html on the dev server. Takes about seven minutes, silently. Add ?preset=VHS or ?mood=dread to narrow it, ?mood=together for combinations. -->
+<h1>Mood checks</h1><pre id="out">Rendering…</pre>
+<script type="module">
+import { render, loudness, difference } from "./measure.js";
+import { PRESETS, applyPreset } from "/src/presets.ts";
+
+const MOODS = ["grotesqueness", "institutionalDecay", "digitalCorruption", "visceralTension", "cosmicDread"];
+const REACH = 7;     // dB of difference between a mood at 0 and at 1, volume aside. How evenly it gets there is travel.html
+const VOLUME = 3;    // dB a mood may change the loudness by
+const BALANCE = 3;   // dB between melody and drums in a preset as it loads
+const TOGETHER = 4;  // dB several moods at once may change the loudness by
+const PUSHED = 6;    // the same with any one mood at its limit
+const query = new URLSearchParams(location.search), only = query.get("preset") ?? "", onlyMood = query.get("mood") ?? "";
+
+const results = [], out = document.getElementById("out");
+const add = (name, ok, detail, numbers) => {
+  results.push({ name, ok, detail, ...numbers });
+  out.innerHTML = results.map(r => `<span class="${r.ok ? "" : "fail"}">${r.ok ? "ok  " : "FAIL"} ${r.name}: ${r.detail}</span>`).join("\n");
+};
+const f = v => v.toFixed(1);
+const balance = async p => (await loudness(await render(p, "melody"))) - (await loudness(await render(p, "drums")));
+
+for (const { name } of PRESETS) {
+  if (name === "Blank Canvas" || !name.includes(only)) continue;
+  const preset = applyPreset(name);
+  const whole = await render(preset), again = await render(preset);
+  const b = await balance(preset);
+  add(`${name}: melody against drums`, Math.abs(b) <= BALANCE, `${f(b)}dB (loudness ${f(await loudness(whole))}, two rolls differ by ${f(difference(whole, again))}dB)`, { b });
+  for (const mood of MOODS.filter(m => m.toLowerCase().includes(onlyMood.toLowerCase()))) {
+    const at = v => { const p = structuredClone(preset); p.surreal[mood] = v; return p; };
+    const [none, half, full] = [await render(at(0)), await render(at(0.5)), await render(at(1))];
+    const reach = difference(none, full), middle = difference(none, half), louder = (await loudness(full)) - (await loudness(none)), pushed = await balance(at(1)), louderHalf = (await loudness(half)) - (await loudness(none));
+    add(`${name}: ${mood}`, reach >= REACH && Math.max(Math.abs(louder), Math.abs(louderHalf)) <= VOLUME && Math.abs(pushed) <= PUSHED,
+      `reaches ${f(middle)}dB halfway, ${f(reach)}dB at full. Loudness ${f(louderHalf)}dB, ${f(louder)}dB, melody against drums ${f(pushed)}dB`, { mood, reach, middle, louder, louderHalf, pushed });
+  }
+  if (onlyMood && onlyMood !== "together") continue;
+  const flat = level => { const p = structuredClone(preset); MOODS.forEach((m, i) => { p.surreal[m] = level[i]; }); return p; };
+  const base = await loudness(await render(flat([0, 0, 0, 0, 0])));
+  for (const [label, level] of [["every mood at half", [.5, .5, .5, .5, .5]], ["every mood at full", [1, 1, 1, 1, 1]], ["tension and dread at full", [0, 0, 0, 1, 1]], ["grotesque and dread at full", [1, 0, 0, 0, 1]]]) {
+    const louder = (await loudness(await render(flat(level)))) - base;
+    add(`${name}: ${label}`, Math.abs(louder) <= TOGETHER, `loudness ${f(louder)}dB`, { louder });
+  }
+}
+window.results = results;
+</script>

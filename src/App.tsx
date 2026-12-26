@@ -1,17 +1,21 @@
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, useRef, useCallback, useEffect, useMemo, memo } from "react";
-import { Play, Square, Save, FolderOpen, Trash2, ChevronDown, ChevronUp, Dice5, Volume2, Link, Music, Zap, Flower2, Shuffle, Maximize2, Download, RotateCcw } from "lucide-react";
+import { Play, Square, Save, FolderOpen, Trash2, ChevronDown, ChevronUp, Dice5, Volume2, Link, Music, Zap, Flower2, Shuffle, Maximize2, Download, RotateCcw, Undo2, Redo2 } from "lucide-react";
 import { listPatterns, getPattern, savePattern, deletePattern } from "./pattern-store";
 import { PRESETS, applyPreset, createDefaultPattern, emptyMelodyStep, hueToColorScheme } from "./presets";
 import type { PatternState, DrumStep, SurrealParams, MelodyStep, ChordType, ArpMode, SynthMode } from "./types";
-import { recordOneLoop, exportMidi, downloadBlob, loopDurationMs } from "./export-utils";
+import { exportWav, exportMidi, downloadBlob } from "./export-utils";
 import { DRUM_VOICES, SCALES, SCALE_NAMES, CHORD_INTERVALS, CHORD_NAMES, ARP_NAMES, SYNTH_MODE_NAMES } from "./types";
 import { getPatternFromURL, setPatternToURL, clearPatternURL } from "./url-sharing";
 import { engine } from "./audio-context";
 import type { AudioEngine } from "./audio-engine";
 import { useSequencer } from "./useSequencer";
+import { loadSession, saveSession, type Session, type StoredSession } from "./session";
+import { changeRing, countSounds, doubleRing, getRing, resizeRing, spreadRing, tiedTo, turnRing, MAX_RING, MIN_RING, type RingId } from "./rings";
+import { exportSteps, loopSteps } from "./schedule";
+import { directorValue, moveDirector, type DirectorAxis } from "./director";
 import {
-  midiToFreq, quantizeToScale, buildChord, generateArp,
+  quantizeToScale, transposeInScale, buildChord, generateArp,
   NOTE_NAMES, noteName, isBlackKey,
 } from "./helpers";
 
@@ -227,14 +231,7 @@ function melodyRowFingerprint(steps: MelodyStep[], noteIndex: number): string {
     const step = steps[i]!;
     const hasNote = step.active && step.notes.includes(noteIndex);
     const isTie = step.active && step.tie;
-    let tiedNote = false;
-    if (isTie && i > 0) {
-      for (let j = i - 1; j >= 0; j--) {
-        const prev = steps[j]!;
-        if (prev.active && !prev.tie) { tiedNote = prev.notes.includes(noteIndex); break; }
-        if (!prev.active || !prev.tie) break;
-      }
-    }
+    const tiedNote = tiedTo(steps, i)?.notes.includes(noteIndex) ?? false;
     // encode cell state: N=note, T=tied, E=empty tie, _=empty
     fp += hasNote ? "N" : tiedNote ? "T" : (isTie && step.notes.length === 0) ? "E" : "_";
   }
@@ -250,6 +247,7 @@ const MelodyRow = memo(function MelodyRow({
   noteName,
   fingerprint: _fp,
   steps,
+  columns,
   onToggle,
   isBlackKey,
   editMode,
@@ -258,6 +256,7 @@ const MelodyRow = memo(function MelodyRow({
   noteName: string;
   fingerprint: string;
   steps: MelodyStep[];
+  columns: number;
   onToggle: (stepIdx: number, noteIndex: number) => void;
   isBlackKey: boolean;
   editMode: "note" | "chord" | "tie";
@@ -277,18 +276,8 @@ const MelodyRow = memo(function MelodyRow({
         const isTie = step.active && step.tie;
         const beatGroup = Math.floor(i / 4);
 
-        // Check if this note is held (tied from a previous step)
-        let isTiedNote = false;
-        if (isTie && i > 0) {
-          for (let j = i - 1; j >= 0; j--) {
-            const prev = steps[j];
-            if (prev && prev.active && !prev.tie) {
-              isTiedNote = prev.notes.includes(noteIndex);
-              break;
-            }
-            if (prev && (!prev.active || !prev.tie)) break;
-          }
-        }
+        // Is this note held over from an earlier step, perhaps round the end of the loop?
+        const isTiedNote = tiedTo(steps, i)?.notes.includes(noteIndex) ?? false;
 
         return (
           <button
@@ -315,6 +304,7 @@ const MelodyRow = memo(function MelodyRow({
           </button>
         );
       })}
+      {Array.from({ length: columns - steps.length }, (_, i) => <div key={`gap-${i}`} className="flex-1 min-w-0" />)}
     </div>
   );
 }, (prev, next) => prev.fingerprint === next.fingerprint && prev.editMode === next.editMode && prev.chordType === next.chordType);
@@ -708,7 +698,7 @@ const RippleCore = memo(function RippleCore({
       // Update audio engine ~15x/sec (setTargetAtTime interpolates the rest)
       if (engine.isReady && now - lastEngineUpdate > 66) {
         lastEngineUpdate = now;
-        engine.updateSurrealParams(lfoValues as unknown as SurrealParams);
+        engine.updateSurrealParams(lfoValues as unknown as SurrealParams, true);
       }
       // Update visual-only state ~4x/sec for blob wobble (does NOT touch pattern state)
       if (now - lastVisualUpdate > 250) {
@@ -844,6 +834,140 @@ const RippleCore = memo(function RippleCore({
 // ──────────────────────────────────────────────
 // Compact Lily Pad — drum pattern indicator for pond view
 // ──────────────────────────────────────────────
+// Dragging on a ring: around it turns the whole ring, outward or inward pulls the step that was grabbed.
+// The first few pixels decide which, so one never turns into the other halfway.
+// ──────────────────────────────────────────────
+const DRAG_THRESHOLD = 6; // pixels before a tap becomes a drag
+
+function useRingDrag({ count, onTurn, onPull }: {
+  count: number;
+  onTurn: (by: number) => void;
+  /** `from` is whatever the step was at when it was grabbed, `outward` is in pixels. */
+  onPull: (step: number, from: number, outward: number) => void;
+}) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const press = useRef<{
+    step: number; from: number | null; x: number; y: number; angle: number; lastAngle: number;
+    around: number; turned: number; mode: "turn" | "pull" | "nothing" | null;
+  } | null>(null);
+  /** What is happening now. `twist` is how far the ring sits between two steps. */
+  const [drag, setDrag] = useState<{ mode: "turn" | "pull"; step: number; turned: number; twist: number } | null>(null);
+
+  const angleOf = (e: React.PointerEvent) => {
+    const box = svgRef.current!.getBoundingClientRect();
+    return Math.atan2(e.clientY - box.top - box.height / 2, e.clientX - box.left - box.width / 2);
+  };
+
+  /** `from` null means the step can't be pulled, only turned. */
+  const start = (e: React.PointerEvent, step: number, from: number | null) => {
+    if (!svgRef.current) return;
+    const angle = angleOf(e);
+    press.current = { step, from, x: e.clientX, y: e.clientY, angle, lastAngle: angle, around: 0, turned: 0, mode: null };
+    (e.target as Element).setPointerCapture(e.pointerId);
+  };
+
+  const move = (e: React.PointerEvent) => {
+    const p = press.current;
+    if (!p || e.buttons === 0) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    const outward = dx * Math.cos(p.angle) + dy * Math.sin(p.angle);
+    if (!p.mode) {
+      const distance = Math.hypot(dx, dy);
+      if (distance < DRAG_THRESHOLD) return;
+      const mostlyOutward = Math.abs(outward) > distance * Math.SQRT1_2;
+      p.mode = !mostlyOutward ? "turn" : p.from !== null ? "pull" : "nothing";
+    }
+    if (p.mode === "pull") {
+      onPull(p.step, p.from!, outward);
+      setDrag({ mode: "pull", step: p.step, turned: 0, twist: 0 });
+    }
+    if (p.mode === "turn") {
+      const angle = angleOf(e);
+      let change = angle - p.lastAngle;
+      if (change > Math.PI) change -= Math.PI * 2;
+      if (change < -Math.PI) change += Math.PI * 2;
+      p.lastAngle = angle;
+      p.around += (change / (Math.PI * 2)) * count;
+      const turned = Math.round(p.around);
+      if (turned !== p.turned) onTurn(turned - p.turned);
+      p.turned = turned;
+      setDrag({ mode: "turn", step: p.step, turned, twist: p.around - turned });
+    }
+  };
+
+  const end = () => setDrag(null);
+  /** True if the last press was a drag, so the click that follows it isn't a tap. */
+  const wasDrag = () => press.current?.mode != null;
+
+  return { svgRef, drag, start, wasDrag, handlers: { onPointerMove: move, onPointerUp: end, onPointerCancel: end } };
+}
+
+const signed = (n: number) => n > 0 ? `+${n}` : `${n}`;
+
+// ──────────────────────────────────────────────
+// Ring Bar — turn, length and spread for one ring, in Radial and Classic
+// ──────────────────────────────────────────────
+const RING_BUTTON = "h-8 min-w-8 px-2 rounded bg-neutral-800 text-neutral-300 hover:bg-neutral-700 hover:text-white disabled:opacity-30 disabled:hover:bg-neutral-800 text-[11px] font-bold tracking-wider cursor-default transition-colors";
+
+const RingBar = memo(function RingBar({ pattern, selected, color, onSelect, onTurn, onResize, onDouble, onSpread }: {
+  pattern: PatternState;
+  selected: RingId;
+  color: string;
+  onSelect: (id: RingId) => void;
+  onTurn: (id: RingId, by: number) => void;
+  onResize: (id: RingId, length: number) => void;
+  onDouble: (id: RingId) => void;
+  onSpread: (id: RingId, count?: number) => void;
+}) {
+  const ring = getRing(pattern, selected);
+  const length = ring.steps.length;
+  const sounds = countSounds(ring);
+  const name = selected === "melody" ? "melody" : pattern.drumTracks[selected]!.name.toLowerCase();
+  const bars = loopSteps(pattern) / pattern.stepsPerBar;
+  const exported = exportSteps(pattern) / pattern.stepsPerBar;
+  const label = "text-[10px] text-neutral-500 tracking-wider uppercase";
+  const value = "w-6 text-center font-mono text-sm text-neutral-200";
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2" role="group" aria-label={`${name} ring`}>
+      <select
+        value={selected}
+        onChange={(e) => onSelect(e.target.value === "melody" ? "melody" : Number(e.target.value))}
+        aria-label="Ring to change"
+        className="h-8 bg-neutral-900 border border-neutral-700 rounded px-2 text-[11px] font-bold tracking-wider"
+        style={{ color }}
+      >
+        {pattern.drumTracks.map((track, i) => <option key={i} value={i}>{track.name}</option>)}
+        <option value="melody">MELODY</option>
+      </select>
+      <div className="flex items-center gap-1">
+        <span className={label}>Turn</span>
+        <button type="button" className={RING_BUTTON} aria-label={`Turn ${name} back one step`} onClick={() => onTurn(selected, -1)}>←</button>
+        <button type="button" className={RING_BUTTON} aria-label={`Turn ${name} forward one step`} onClick={() => onTurn(selected, 1)}>→</button>
+      </div>
+      <div className="flex items-center gap-1">
+        <span className={label}>Steps</span>
+        <button type="button" className={RING_BUTTON} aria-label={`Shorten ${name}`} disabled={length <= MIN_RING} onClick={() => onResize(selected, length - 1)}>−</button>
+        <span className={value} aria-live="polite">{length}</span>
+        <button type="button" className={RING_BUTTON} aria-label={`Lengthen ${name}`} disabled={length >= MAX_RING} onClick={() => onResize(selected, length + 1)}>+</button>
+        <button type="button" className={RING_BUTTON} title="Copy the ring onto itself, so each half can differ" aria-label={`Double ${name}`} disabled={length * 2 > MAX_RING} onClick={() => onDouble(selected)}>×2</button>
+      </div>
+      <div className="flex items-center gap-1">
+        <span className={label}>{selected === "melody" ? "Notes" : "Hits"}</span>
+        <button type="button" className={RING_BUTTON} title="Take one out and spread the rest evenly" aria-label={`One fewer on ${name}, spread evenly`} disabled={sounds === 0} onClick={() => onSpread(selected, sounds - 1)}>−</button>
+        <span className={value} aria-live="polite">{sounds}</span>
+        <button type="button" className={RING_BUTTON} title="Add one and spread them all evenly" aria-label={`One more on ${name}, spread evenly`} disabled={sounds >= length} onClick={() => onSpread(selected, sounds + 1)}>+</button>
+        <button type="button" className={RING_BUTTON} title="Space them out as evenly as they can be" aria-label={`Spread ${name} evenly`} disabled={sounds === 0} onClick={() => onSpread(selected)}>EVEN</button>
+      </div>
+      <span className="text-[11px] text-neutral-500 font-mono">
+        {bars === 1 ? "rings meet every bar" : `rings meet every ${bars} bars`}
+        {exported < bars ? ` (export stops at ${exported})` : ""}
+      </span>
+    </div>
+  );
+});
+
+// ──────────────────────────────────────────────
 const LilyPad = memo(function LilyPad({
   steps,
   currentStep,
@@ -853,7 +977,11 @@ const LilyPad = memo(function LilyPad({
   trackIdx,
   muted,
   onToggleStep,
+  onSetVelocity,
   onToggleMute,
+  onTurn,
+  onSelect,
+  selected,
 }: {
   steps: DrumStep[];
   currentStep: number;
@@ -863,8 +991,25 @@ const LilyPad = memo(function LilyPad({
   trackIdx: number;
   muted: boolean;
   onToggleStep: (trackIdx: number, stepIdx: number) => void;
+  onSetVelocity: (trackIdx: number, stepIdx: number, velocity: number) => void;
   onToggleMute: (trackIdx: number) => void;
+  onTurn: (id: RingId, by: number) => void;
+  onSelect: (id: RingId) => void;
+  selected: boolean;
 }) {
+  // Pulling an active step outward makes it louder, inward quieter. Dragging around turns the ring.
+  const { svgRef, drag, start, wasDrag, handlers } = useRingDrag({
+    count: steps.length,
+    onTurn: (by) => onTurn(trackIdx, by),
+    onPull: (step, from, outward) => {
+      onSetVelocity(trackIdx, step, Math.round(Math.max(0.05, Math.min(1, from + outward / 100)) * 100) / 100);
+    },
+  });
+  const caption = !drag ? voiceName
+    : drag.mode === "turn" ? signed(drag.turned)
+    : `${Math.round((steps[drag.step]?.velocity ?? 0) * 100)}%`;
+  const now = isPlaying && currentStep >= 0 ? currentStep % steps.length : -1;
+
   const svgSize = 80;
   const cx = svgSize / 2;
   const cy = svgSize / 2;
@@ -878,7 +1023,7 @@ const LilyPad = memo(function LilyPad({
       className="cursor-default select-none"
       style={{ opacity: muted ? 0.3 : 1, transition: "opacity 150ms" }}
     >
-      <svg viewBox={`0 0 ${svgSize} ${svgSize}`} className="w-full h-full" style={{ touchAction: "none" }}
+      <svg ref={svgRef} viewBox={`0 0 ${svgSize} ${svgSize}`} className="w-full h-full" style={{ touchAction: "none" }}
         role="group" aria-label={`${voiceName} drum pattern`}>
         <defs>
           <GlowFilter id={`lilyGlow-${trackIdx}`} blur={3} />
@@ -886,18 +1031,26 @@ const LilyPad = memo(function LilyPad({
 
         {/* Lily pad base — the "leaf" */}
         <circle cx={cx} cy={cy} r={padR}
-          fill={`${color}15`} stroke={`${color}40`} strokeWidth="1"
+          fill={`${color}15`} stroke={selected ? color : `${color}40`} strokeWidth="1"
           className="cursor-default"
           role="button" aria-label={`${muted ? "Unmute" : "Mute"} ${voiceName}`}
-          onClick={(e) => { e.stopPropagation(); onToggleMute(trackIdx); }}
+          onClick={(e) => { e.stopPropagation(); onSelect(trackIdx); onToggleMute(trackIdx); }}
         />
 
         {/* Voice name in center */}
         <text x={cx} y={cy - 1} textAnchor="middle" dominantBaseline="middle"
           fill={color} fontSize="7" fontFamily="monospace" fontWeight="bold" opacity={0.7}
           className="cursor-default pointer-events-none">
-          {voiceName}
+          {caption}
         </text>
+
+        {/* Length, shown when the ring doesn't fit the bar and so drifts against the others */}
+        {!muted && 16 % steps.length !== 0 && (
+          <text x={cx} y={cy + 8} textAnchor="middle" dominantBaseline="middle"
+            fill={color} fontSize="6" fontFamily="monospace" className="pointer-events-none" opacity={0.7}>
+            {steps.length}
+          </text>
+        )}
 
         {/* Mute indicator (visual only — center pad toggles mute) */}
         {muted && (
@@ -909,10 +1062,10 @@ const LilyPad = memo(function LilyPad({
 
         {/* Step dots around the rim */}
         {steps.map((step, i) => {
-          const angle = (i / steps.length) * Math.PI * 2 - Math.PI / 2;
+          const angle = ((i + (drag?.twist ?? 0)) / steps.length) * Math.PI * 2 - Math.PI / 2;
           const sx = cx + Math.cos(angle) * stepR;
           const sy = cy + Math.sin(angle) * stepR;
-          const isCurrent = isPlaying && (currentStep % steps.length) === i;
+          const isCurrent = i === now;
 
           return (
             <g key={i}>
@@ -920,15 +1073,17 @@ const LilyPad = memo(function LilyPad({
               <circle cx={sx} cy={sy} r={hitR}
                 fill="transparent" className="cursor-default"
                 role="checkbox" aria-checked={step.active} aria-label={`${voiceName} step ${i + 1}`}
-                onClick={(e) => { e.stopPropagation(); onToggleStep(trackIdx, i); }} />
+                onPointerDown={(e) => { onSelect(trackIdx); start(e, i, step.active ? step.velocity : null); }}
+                {...handlers}
+                onClick={(e) => { e.stopPropagation(); if (!wasDrag()) onToggleStep(trackIdx, i); }} />
               {/* Step dot — always outlined, filled when active */}
               <circle
                 cx={sx} cy={sy}
-                r={isCurrent ? dotR + 1.5 : dotR}
+                r={(step.active ? dotR * (0.55 + step.velocity * 0.6) : dotR) + (isCurrent ? 1.5 : 0)}
                 fill={step.active ? (isCurrent ? "white" : color) : "transparent"}
                 stroke={isCurrent && step.active ? "white" : color}
                 strokeWidth={step.active ? 1.2 : 0.8}
-                opacity={step.active ? (step.accent ? 1 : 0.8) : 0.4}
+                opacity={step.active ? (step.accent ? 1 : 0.8) : isCurrent ? 0.9 : 0.4}
                 filter={isCurrent && step.active ? `url(#lilyGlow-${trackIdx})` : undefined}
                 className="pointer-events-none"
               />
@@ -945,6 +1100,17 @@ function radialNoteToHue(note: number, rootNote: number, pitchRange = 24): numbe
   return ((note - rootNote) / pitchRange) * 280 + 120;
 }
 
+const PIXELS_PER_SEMITONE = 6;
+
+/** Pitch after dragging a note outward (higher) or inward (lower) from where it was grabbed. */
+function draggedPitch(startNote: number, pixelsOutward: number, rootNote: number, scaleIntervals: number[]): number {
+  const semitones = Math.round(pixelsOutward / PIXELS_PER_SEMITONE);
+  if (semitones === 0) return startNote;
+  const lowest = Math.min(rootNote, startNote);
+  const highest = Math.max(rootNote + 24, startNote);
+  return quantizeToScale(Math.max(lowest, Math.min(highest, startNote + semitones)), rootNote, scaleIntervals);
+}
+
 // ──────────────────────────────────────────────
 // Melody Ring — outer ring of spores for pond view
 // ──────────────────────────────────────────────
@@ -958,7 +1124,10 @@ const MelodyRing = memo(function MelodyRing({
   scale,
   onDragPitch,
   onToggleStep,
-  onTapRing,
+  onTurn,
+  onSelect,
+  selected,
+  muted,
   viewSize,
   isMobile = false,
 }: {
@@ -971,12 +1140,13 @@ const MelodyRing = memo(function MelodyRing({
   scale: string;
   onDragPitch: (stepIdx: number, note: number) => void;
   onToggleStep: (stepIdx: number) => void;
-  onTapRing: () => void;
+  onTurn: (id: RingId, by: number) => void;
+  onSelect: (id: RingId) => void;
+  selected: boolean;
+  muted: boolean;
   viewSize: number;
   isMobile?: boolean;
 }) {
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [dragging, setDragging] = useState<number | null>(null);
   const [hoveredSpore, setHoveredSpore] = useState<number | null>(null);
 
   const cx = viewSize / 2;
@@ -990,68 +1160,42 @@ const MelodyRing = memo(function MelodyRing({
 
   const scaleIntervals = SCALES[scale] ?? SCALES.chromatic!;
 
-  const stepAngle = useCallback((i: number) => {
-    return (i / steps.length) * Math.PI * 2 - Math.PI / 2;
-  }, [steps.length]);
-
-  const didDragRef = useRef(false);
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
-  const DRAG_THRESHOLD = 5; // pixels before a tap becomes a drag
-
-  // Handle drag for pitch adjustment (active steps only)
-  const handlePointerDown = useCallback((e: React.PointerEvent, stepIdx: number) => {
-    if (!steps[stepIdx]?.active) return;
-    didDragRef.current = false;
-    setDragging(stepIdx);
-    pointerStartRef.current = { x: e.clientX, y: e.clientY };
-    (e.target as Element).setPointerCapture(e.pointerId);
-  }, [steps]);
-
-  const handlePointerMove = useCallback((e: React.PointerEvent) => {
-    if (dragging === null || !svgRef.current) return;
-    // Check if we've moved past the drag threshold
-    if (!didDragRef.current && pointerStartRef.current) {
-      const dx = e.clientX - pointerStartRef.current.x;
-      const dy = e.clientY - pointerStartRef.current.y;
-      if (dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD) return;
-      didDragRef.current = true;
+  // A tied step sits at the pitch of the note it holds
+  const pitches = useMemo(() => {
+    let held = rootNote;
+    // Twice round, so a tie on step 1 finds the note held over from the end of the bar
+    const walk = steps.map(() => rootNote);
+    for (let i = 0; i < steps.length * 2; i++) {
+      const step = steps[i % steps.length]!;
+      if (step.active && !step.tie) held = step.notes[0] ?? rootNote;
+      walk[i % steps.length] = step.active ? held : rootNote;
     }
-    const rect = svgRef.current.getBoundingClientRect();
-    const mx = ((e.clientX - rect.left) / rect.width) * viewSize;
-    const my = ((e.clientY - rect.top) / rect.height) * viewSize;
-    const dx = mx - cx;
-    const dy = my - cy;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    // Map distance from center to pitch: closer = lower, farther = higher
-    const normalizedDist = (dist - (ringR - pitchOffset)) / (pitchOffset * 2);
-    const pitchVal = Math.max(0, Math.min(1, normalizedDist));
-    const rawNote = rootNote + Math.round(pitchVal * pitchRange);
-    const note = quantizeToScale(rawNote, rootNote, scaleIntervals);
-    onDragPitch(dragging, note);
-  }, [dragging, cx, cy, ringR, pitchOffset, rootNote, pitchRange, scaleIntervals, onDragPitch, viewSize]);
+    return walk;
+  }, [steps, rootNote]);
 
-  const handlePointerUp = useCallback(() => { setDragging(null); }, []);
+  // Pulling a note outward raises it, inward lowers it. Dragging around turns the ring.
+  const { svgRef, drag, start, wasDrag, handlers } = useRingDrag({
+    count: steps.length,
+    onTurn: (by) => onTurn("melody", by),
+    onPull: (step, from, outward) => onDragPitch(step, draggedPitch(from, outward, rootNote, scaleIntervals)),
+  });
+  const stepAngle = (i: number) => ((i + (drag?.twist ?? 0)) / steps.length) * Math.PI * 2 - Math.PI / 2;
+  const now = isPlaying && currentStep >= 0 ? currentStep % steps.length : -1;
 
   return (
     <svg
       ref={svgRef}
       viewBox={`0 0 ${viewSize} ${viewSize}`}
       className="absolute inset-0 w-full h-full"
-      style={{ pointerEvents: "none", overflow: "visible", touchAction: "none" }}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
+      style={{ pointerEvents: "none", overflow: "visible", touchAction: "none", opacity: muted ? 0.3 : 1 }}
     >
       <defs>
         <GlowFilter id="sporeGlow" blur={3} />
       </defs>
 
-      {/* Melody ring track — visible lane (tap to expand editor) */}
+      {/* Melody ring track */}
       <circle cx={cx} cy={cy} r={ringR}
-        fill="none" stroke="hsl(200, 20%, 18%)" strokeWidth="12" opacity={0.01}
-        style={{ pointerEvents: "all" }} className="cursor-default"
-        onClick={onTapRing} />
-      <circle cx={cx} cy={cy} r={ringR}
-        fill="none" stroke="hsl(200, 20%, 18%)" strokeWidth="1" opacity={0.5}
+        fill="none" stroke={selected ? "hsl(200, 25%, 34%)" : "hsl(200, 20%, 18%)"} strokeWidth="1" opacity={0.5}
         style={{ pointerEvents: "none" }} />
       <circle cx={cx} cy={cy} r={ringR - pitchOffset}
         fill="none" stroke="hsl(200, 15%, 14%)" strokeWidth="0.5" opacity={0.25}
@@ -1069,8 +1213,8 @@ const MelodyRing = memo(function MelodyRing({
 
         const a1 = stepAngle(i);
         const a2 = stepAngle(nextIdx);
-        const note1 = step.notes[0] ?? rootNote;
-        const note2 = nextStep.notes[0] ?? rootNote;
+        const note1 = pitches[i]!;
+        const note2 = pitches[nextIdx]!;
         const r1 = ringR + ((note1 - rootNote) / pitchRange - 0.5) * pitchOffset * 2;
         const r2 = ringR + ((note2 - rootNote) / pitchRange - 0.5) * pitchOffset * 2;
         const x1 = cx + Math.cos(a1) * r1;
@@ -1093,25 +1237,30 @@ const MelodyRing = memo(function MelodyRing({
           <path key={`tendril-${i}`}
             d={`M ${x1} ${y1} Q ${cpx} ${cpy} ${x2} ${y2}`}
             fill="none" stroke={`hsl(${hue}, 50%, 35%)`}
-            strokeWidth={step.slide ? 2 : 1}
+            strokeWidth={nextStep.tie ? 3 : step.slide ? 2 : 1}
             opacity={0.4 + surreal.visceralTension * 0.3} />
         );
       })}
 
+      {drag?.mode === "turn" && (
+        <text x={cx} y={cy - ringR + 22} textAnchor="middle" className="pointer-events-none"
+          fill={colorScheme.glow} fontSize="10" fontFamily="monospace">{signed(drag.turned)}</text>
+      )}
+
       {/* Spore nodes */}
       {steps.map((step, i) => {
         const angle = stepAngle(i);
-        const note = step.notes[0] ?? rootNote;
+        const note = pitches[i]!;
         const pitchNorm = (note - rootNote) / pitchRange;
         const r = ringR + (pitchNorm - 0.5) * pitchOffset * 2;
         const sx = cx + Math.cos(angle) * r;
         const sy = cy + Math.sin(angle) * r;
-        const isCurrent = isPlaying && i === currentStep;
+        const isCurrent = i === now;
         const isHov = hoveredSpore === i;
-        const isDrag = dragging === i;
+        const isDrag = drag?.mode === "pull" && drag.step === i;
         const hue = radialNoteToHue(note, rootNote);
 
-        const baseR = step.active ? (step.velocity >= 0.5 ? (isMobile ? 7 : 5) : (isMobile ? 5 : 3.5)) : (isMobile ? 3 : 2);
+        const baseR = step.tie ? (isMobile ? 4 : 3) : step.active ? (step.velocity >= 0.5 ? (isMobile ? 7 : 5) : (isMobile ? 5 : 3.5)) : (isMobile ? 3 : 2);
         const displayR = isDrag ? baseR + 3 : isHov ? baseR + 2 : isCurrent && step.active ? baseR + 1.5 : baseR;
         const hitAreaR = isMobile ? 16 : 12;
 
@@ -1122,8 +1271,10 @@ const MelodyRing = memo(function MelodyRing({
               fill="transparent"
               style={{ pointerEvents: "all", touchAction: "none" }}
               className="cursor-default"
-              onClick={() => { if (!steps[i]?.active || !didDragRef.current) onToggleStep(i); }}
-              onPointerDown={(e) => handlePointerDown(e, i)}
+              role="checkbox" aria-checked={step.active} aria-label={`Melody step ${i + 1}`}
+              onClick={() => { if (!wasDrag()) onToggleStep(i); }}
+              onPointerDown={(e) => { onSelect("melody"); start(e, i, step.active && !step.tie ? step.notes[0] ?? rootNote : null); }}
+              {...handlers}
               onPointerEnter={() => setHoveredSpore(i)}
               onPointerLeave={() => setHoveredSpore(null)} />
             {/* Node visual — always outlined, filled when active */}
@@ -1135,281 +1286,28 @@ const MelodyRing = memo(function MelodyRing({
                 ? (isDrag ? "white" : isCurrent ? "white" : `hsl(${hue}, 50%, 50%)`)
                 : `hsl(${hue}, 30%, 35%)`}
               strokeWidth={step.active ? 1 : 0.7}
-              opacity={step.active ? (isDrag || isCurrent ? 1 : 0.8) : 0.4}
+              opacity={step.active ? (isDrag || isCurrent ? 1 : 0.8) : isCurrent ? 0.9 : 0.4}
               filter={isCurrent && step.active ? "url(#sporeGlow)" : undefined}
               style={{ transition: "r 80ms" }} />
+            {/* Chord: how many notes sound together */}
+            {step.active && !step.tie && step.notes.length > 1 && (
+              <text x={sx} y={sy} textAnchor="middle" dominantBaseline="central" className="pointer-events-none"
+                fill="rgba(0,0,0,0.65)" fontSize={isMobile ? 8 : 6} fontFamily="monospace" fontWeight="bold">
+                {step.notes.length}
+              </text>
+            )}
             {/* Step number on hover/drag */}
             {(isHov || isDrag) && (
               <text x={sx} y={sy - displayR - 5}
                 textAnchor="middle" fill={`hsl(${hue}, 50%, 65%)`}
                 fontSize="6" fontFamily="monospace">
-                {i + 1}{step.active ? `:${noteName(note)}` : ""}
+                {i + 1}{step.tie ? " held" : step.active ? ` ${step.notes.map(noteName).join(" ")}` : ""}
               </text>
             )}
           </g>
         );
       })}
     </svg>
-  );
-});
-
-// ──────────────────────────────────────────────
-// Melody Flower — circular 16-step melody editor (expanded view)
-// ──────────────────────────────────────────────
-const MelodyFlower = memo(function MelodyFlower({
-  steps,
-  currentStep,
-  isPlaying,
-  colorScheme,
-  rootNote,
-  scale,
-  onToggleStep,
-  onDragPitch,
-  onToggleMute,
-  muted,
-  isMobile = false,
-}: {
-  steps: MelodyStep[];
-  currentStep: number;
-  isPlaying: boolean;
-  colorScheme: { bg: string; accent: string; glow: string };
-  rootNote: number;
-  scale: string;
-  onToggleStep: (stepIdx: number) => void;
-  onDragPitch: (stepIdx: number, note: number) => void;
-  onToggleMute: () => void;
-  muted: boolean;
-  isMobile?: boolean;
-}) {
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [dragging, setDragging] = useState<number | null>(null);
-  const [hoveredStep, setHoveredStep] = useState<number | null>(null);
-
-  const size = 220;
-  const cx = size / 2;
-  const cy = size / 2;
-  const ringR = size * 0.36; // ring where step dots sit
-  const innerR = size * 0.15; // center circle
-  const dotBaseR = isMobile ? 8 : 6;
-  const pitchRange = 24;
-
-  const didDragRef = useRef(false);
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
-  const DRAG_THRESHOLD = 5;
-
-  const handlePointerDown = useCallback((e: React.PointerEvent, stepIdx: number) => {
-    if (!steps[stepIdx]?.active) return;
-    didDragRef.current = false;
-    pointerStartRef.current = { x: e.clientX, y: e.clientY };
-    setDragging(stepIdx);
-    (e.target as Element).setPointerCapture(e.pointerId);
-  }, [steps]);
-
-  const handlePointerMove = useCallback((e: React.PointerEvent) => {
-    if (dragging === null || !svgRef.current) return;
-    // Check drag threshold before committing to drag
-    if (!didDragRef.current && pointerStartRef.current) {
-      const dx = e.clientX - pointerStartRef.current.x;
-      const dy = e.clientY - pointerStartRef.current.y;
-      if (dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD) return;
-      didDragRef.current = true;
-    }
-    const rect = svgRef.current.getBoundingClientRect();
-    const mx = ((e.clientX - rect.left) / rect.width) * size;
-    const my = ((e.clientY - rect.top) / rect.height) * size;
-    const dist = Math.sqrt((mx - cx) ** 2 + (my - cy) ** 2);
-    // Map radial distance to pitch: closer to center = lower, farther = higher
-    const normalizedDist = (dist - innerR) / (ringR * 1.6 - innerR);
-    const pitchVal = Math.max(0, Math.min(1, normalizedDist));
-    const rawNote = rootNote + Math.round(pitchVal * pitchRange);
-    const scaleIntervals = SCALES[scale] ?? SCALES.chromatic!;
-    const note = quantizeToScale(rawNote, rootNote, scaleIntervals);
-    onDragPitch(dragging, note);
-  }, [dragging, cx, cy, innerR, ringR, rootNote, scale, onDragPitch]);
-
-  const handlePointerUp = useCallback(() => { setDragging(null); }, []);
-
-  const playheadAngle = currentStep >= 0
-    ? (currentStep / steps.length) * 360 - 90
-    : -90;
-
-  return (
-    <div className={`flex flex-col items-center ${muted ? "opacity-30" : ""}`}>
-      <button
-        type="button"
-        onClick={onToggleMute}
-        className="text-[9px] font-bold tracking-wider uppercase cursor-default mb-1 transition-colors"
-        style={{ color: muted ? "#555" : colorScheme.accent }}
-      >
-        MELODY {muted ? "(MUTED)" : ""}
-      </button>
-      <svg
-        ref={svgRef}
-        viewBox={`0 0 ${size} ${size}`}
-        className="w-full aspect-square"
-        style={{ touchAction: "none" }}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerUp}
-      >
-        <defs>
-          <GlowFilter id="melFlowerGlow" blur={2} />
-        </defs>
-
-        {/* Ring track */}
-        <circle cx={cx} cy={cy} r={ringR}
-          fill="none" stroke={`${colorScheme.accent}20`} strokeWidth="1" />
-
-        {/* Beat marker dots (clock face) */}
-        {steps.map((_, i) => {
-          const angle = (i / steps.length) * Math.PI * 2 - Math.PI / 2;
-          const dotR = ringR + 12;
-          const dx = cx + Math.cos(angle) * dotR;
-          const dy = cy + Math.sin(angle) * dotR;
-          const isBeat = i % 4 === 0;
-          return (
-            <circle
-              key={`tick-${i}`}
-              cx={dx} cy={dy}
-              r={isBeat ? 2 : 1}
-              fill={i === currentStep && isPlaying ? colorScheme.accent : isBeat ? "#555" : "#333"}
-              opacity={i === currentStep && isPlaying ? 1 : 0.5}
-            />
-          );
-        })}
-
-        {/* Step nodes on the ring */}
-        {steps.map((step, i) => {
-          const angle = (i / steps.length) * Math.PI * 2 - Math.PI / 2;
-          const note = step.notes[0] ?? rootNote;
-          const pitchNorm = step.active ? (note - rootNote) / pitchRange : 0.5;
-          // Active notes offset radially by pitch
-          const r = step.active ? ringR + (pitchNorm - 0.5) * ringR * 0.4 : ringR;
-          const sx = cx + Math.cos(angle) * r;
-          const sy = cy + Math.sin(angle) * r;
-          const isCurrent = isPlaying && i === currentStep;
-          const isHov = hoveredStep === i;
-          const isDrag = dragging === i;
-          const hue = step.active ? radialNoteToHue(note, rootNote) : 200;
-
-          const nodeR = isDrag ? dotBaseR + 4 : isHov ? dotBaseR + 2 : isCurrent && step.active ? dotBaseR + 1 : dotBaseR;
-
-          return (
-            <g key={`mel-${i}`}>
-              {/* Hit area */}
-              <circle cx={sx} cy={sy} r={isMobile ? 18 : 14}
-                fill="transparent"
-                className="cursor-default"
-                style={{ touchAction: "none" }}
-                onClick={() => { if (!steps[i]?.active || !didDragRef.current) onToggleStep(i); }}
-                onPointerDown={(e) => handlePointerDown(e, i)}
-                onPointerEnter={() => setHoveredStep(i)}
-                onPointerLeave={() => setHoveredStep(null)} />
-              {/* Node — outlined always, filled when active */}
-              <circle cx={sx} cy={sy} r={nodeR}
-                fill={step.active
-                  ? (isCurrent ? "white" : step.tie ? `hsl(${hue}, 30%, 30%)` : `hsl(${hue}, 55%, ${35 + step.velocity * 25}%)`)
-                  : (isHov ? `${colorScheme.accent}15` : "transparent")}
-                stroke={step.active
-                  ? (isDrag || isCurrent ? "white" : `hsl(${hue}, 50%, 50%)`)
-                  : (isHov ? `${colorScheme.accent}88` : `${colorScheme.accent}35`)}
-                strokeWidth={step.active ? 1.2 : 0.7}
-                opacity={step.active ? (isDrag || isCurrent ? 1 : 0.85) : (isHov ? 0.7 : 0.35)}
-                filter={isCurrent && step.active ? "url(#melFlowerGlow)" : undefined}
-                style={{ transition: "r 80ms" }}
-              />
-              {/* Tie indicator — dashed arc to next step */}
-              {step.tie && (
-                <text x={sx} y={sy} textAnchor="middle" dominantBaseline="middle"
-                  fill={`hsl(${hue}, 40%, 55%)`} fontSize="7" fontFamily="monospace" className="pointer-events-none">
-                  ~
-                </text>
-              )}
-              {/* Note name on hover/active */}
-              {(isHov || isDrag) && step.active && !step.tie && (
-                <text x={sx} y={sy - nodeR - 5}
-                  textAnchor="middle" fill={`hsl(${hue}, 50%, 65%)`}
-                  fontSize="7" fontFamily="monospace" className="pointer-events-none">
-                  {noteName(note)}
-                </text>
-              )}
-              {/* Step number for inactive on hover */}
-              {isHov && !step.active && (
-                <text x={sx} y={sy - nodeR - 4}
-                  textAnchor="middle" fill="#666"
-                  fontSize="6" fontFamily="monospace" className="pointer-events-none">
-                  {i + 1}
-                </text>
-              )}
-              {/* Chord indicator — small dots for extra notes */}
-              {step.active && !step.tie && step.notes.length > 1 && (
-                <text x={sx} y={sy + nodeR + 7}
-                  textAnchor="middle" fill={`hsl(${hue}, 40%, 50%)`}
-                  fontSize="5" fontFamily="monospace" className="pointer-events-none">
-                  {step.notes.length}
-                </text>
-              )}
-            </g>
-          );
-        })}
-
-        {/* Connections between consecutive active steps */}
-        {steps.map((step, i) => {
-          if (!step.active) return null;
-          const nextIdx = (i + 1) % steps.length;
-          const nextStep = steps[nextIdx];
-          if (!nextStep?.active) return null;
-
-          const a1 = (i / steps.length) * Math.PI * 2 - Math.PI / 2;
-          const a2 = (nextIdx / steps.length) * Math.PI * 2 - Math.PI / 2;
-          const note1 = step.notes[0] ?? rootNote;
-          const note2 = nextStep.notes[0] ?? rootNote;
-          const r1 = ringR + ((note1 - rootNote) / pitchRange - 0.5) * ringR * 0.4;
-          const r2 = ringR + ((note2 - rootNote) / pitchRange - 0.5) * ringR * 0.4;
-          const x1 = cx + Math.cos(a1) * r1;
-          const y1 = cy + Math.sin(a1) * r1;
-          const x2 = cx + Math.cos(a2) * r2;
-          const y2 = cy + Math.sin(a2) * r2;
-          const hue = radialNoteToHue((note1 + note2) / 2, rootNote);
-
-          return (
-            <line key={`conn-${i}`}
-              x1={x1} y1={y1} x2={x2} y2={y2}
-              stroke={`hsl(${hue}, 35%, 35%)`}
-              strokeWidth={nextStep.tie ? 2 : 0.8}
-              opacity={nextStep.tie ? 0.5 : 0.25}
-              strokeDasharray={nextStep.slide ? "none" : "2 3"} />
-          );
-        })}
-
-        {/* Center circle */}
-        <circle cx={cx} cy={cy} r={innerR}
-          fill={colorScheme.bg} stroke={colorScheme.accent} strokeWidth="1.5" opacity={0.85} />
-        <text x={cx} y={cy - 3} textAnchor="middle" dominantBaseline="middle"
-          fill={colorScheme.accent} fontSize="7" fontFamily="monospace" fontWeight="bold" opacity={0.6}
-          className="pointer-events-none">
-          MELODY
-        </text>
-        <text x={cx} y={cy + 7} textAnchor="middle" dominantBaseline="middle"
-          fill="#666" fontSize="5" fontFamily="monospace" className="pointer-events-none">
-          tap to toggle
-        </text>
-
-        {/* Playhead */}
-        {isPlaying && currentStep >= 0 && (
-          <line
-            x1={cx} y1={cy}
-            x2={cx + Math.cos((playheadAngle * Math.PI) / 180) * (ringR + 14)}
-            y2={cy + Math.sin((playheadAngle * Math.PI) / 180) * (ringR + 14)}
-            stroke={colorScheme.accent}
-            strokeWidth="1.5"
-            opacity={0.5}
-            filter="url(#melFlowerGlow)"
-            style={{ transition: isPlaying ? "all 150ms linear" : "none" }}
-          />
-        )}
-      </svg>
-    </div>
   );
 });
 
@@ -1425,13 +1323,14 @@ function RadialScene({
   beatPulse,
   onUpdateSurreal,
   onToggleDrumStep,
+  onSetDrumVelocity,
   onToggleDrumMute,
   onDragMelodyPitch,
   onToggleMelodyStep,
   onToggleMelodyMute,
-  melodyExpanded,
-  onExpandMelody,
-  surreal,
+  onTurnRing,
+  onSelectRing,
+  selectedRing,
 }: {
   pattern: PatternState;
   currentStep: number;
@@ -1441,13 +1340,14 @@ function RadialScene({
   beatPulse: number;
   onUpdateSurreal: (key: keyof SurrealParams, value: number) => void;
   onToggleDrumStep: (trackIdx: number, stepIdx: number) => void;
+  onSetDrumVelocity: (trackIdx: number, stepIdx: number, velocity: number) => void;
   onToggleDrumMute: (trackIdx: number) => void;
   onDragMelodyPitch: (stepIdx: number, note: number) => void;
   onToggleMelodyStep: (stepIdx: number) => void;
   onToggleMelodyMute: () => void;
-  melodyExpanded: boolean;
-  onExpandMelody: (expanded: boolean) => void;
-  surreal: SurrealParams;
+  onTurnRing: (id: RingId, by: number) => void;
+  onSelectRing: (id: RingId) => void;
+  selectedRing: RingId;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState(400);
@@ -1528,41 +1428,18 @@ function RadialScene({
   }, []);
   const isMobile = windowWidth < 520;
 
-  // Shared expanded overlays
-  const expandedMelody = melodyExpanded && (
-    <div className="mt-3 relative">
-      <div className="flex items-center justify-between mb-1 px-2">
-        <span className="text-[10px] font-bold tracking-[0.2em] uppercase" style={{ color: colorScheme.accent }}>
-          MELODY — EDIT PATTERN
-        </span>
-        <button
-          type="button"
-          onClick={() => onExpandMelody(false)}
-          className="text-[10px] px-2 py-0.5 rounded bg-neutral-800 text-neutral-400 cursor-default"
-        >
-          CLOSE
-        </button>
-      </div>
-      <div className="flex justify-center">
-        <div style={{ maxWidth: "300px", width: "100%" }}>
-          <MelodyFlower
-            steps={pattern.melodyTrack.steps}
-            currentStep={currentStep}
-            isPlaying={isPlaying}
-            colorScheme={colorScheme}
-            rootNote={pattern.rootNote}
-            scale={pattern.scale}
-            onToggleStep={onToggleMelodyStep}
-            onDragPitch={onDragMelodyPitch}
-            onToggleMute={onToggleMelodyMute}
-            muted={pattern.melodyTrack.muted}
-            isMobile={isMobile}
-          />
-        </div>
-      </div>
-    </div>
+  const melodyMute = (
+    <button
+      type="button"
+      onClick={onToggleMelodyMute}
+      aria-label={pattern.melodyTrack.muted ? "Unmute melody" : "Mute melody"}
+      className={`text-[10px] font-bold tracking-wider px-3 py-1.5 rounded cursor-default ${
+        pattern.melodyTrack.muted ? "text-neutral-500 bg-neutral-900" : "text-cyan-400 bg-cyan-900/30"
+      }`}
+    >
+      MELODY {pattern.melodyTrack.muted ? "MUTED" : "ON"}
+    </button>
   );
-
 
   // ── Mobile: stacked vertical layout (effects → drums → melody) ──
   if (isMobile) {
@@ -1614,16 +1491,20 @@ function RadialScene({
                   trackIdx={i}
                   muted={track.muted}
                   onToggleStep={onToggleDrumStep}
+                  onSetVelocity={onSetDrumVelocity}
                   onToggleMute={onToggleDrumMute}
+                  onTurn={onTurnRing}
+                  onSelect={onSelectRing}
+                  selected={selectedRing === i}
                 />
               </div>
             ))}
           </div>
         </div>
 
-        {/* ── Melody (MelodyRing + expand) ── */}
+        {/* ── Melody (MelodyRing) ── */}
         <div>
-          <div className="text-[10px] font-bold tracking-[0.2em] uppercase text-neutral-500 mb-2 px-1">MELODY</div>
+          <div className="mb-2">{melodyMute}</div>
           <div className="mx-auto relative" style={{ maxWidth: "300px", aspectRatio: "1" }}>
             <MelodyRing
               steps={pattern.melodyTrack.steps}
@@ -1635,12 +1516,14 @@ function RadialScene({
               scale={pattern.scale}
               onDragPitch={onDragMelodyPitch}
               onToggleStep={onToggleMelodyStep}
-              onTapRing={() => onExpandMelody(!melodyExpanded)}
+              onTurn={onTurnRing}
+              onSelect={onSelectRing}
+              selected={selectedRing === "melody"}
+              muted={pattern.melodyTrack.muted}
               viewSize={300}
               isMobile={isMobile}
             />
           </div>
-          {expandedMelody}
         </div>
       </div>
     );
@@ -1698,7 +1581,10 @@ function RadialScene({
           scale={pattern.scale}
           onDragPitch={onDragMelodyPitch}
           onToggleStep={onToggleMelodyStep}
-          onTapRing={() => onExpandMelody(!melodyExpanded)}
+          onTurn={onTurnRing}
+          onSelect={onSelectRing}
+          selected={selectedRing === "melody"}
+          muted={pattern.melodyTrack.muted}
           viewSize={400}
           isMobile={isMobile}
         />
@@ -1743,14 +1629,17 @@ function RadialScene({
                 trackIdx={i}
                 muted={track.muted}
                 onToggleStep={onToggleDrumStep}
+                onSetVelocity={onSetDrumVelocity}
                 onToggleMute={onToggleDrumMute}
+                onTurn={onTurnRing}
+                onSelect={onSelectRing}
+                selected={selectedRing === i}
               />
             </div>
           );
         })}
+        <div className="absolute left-0 bottom-0">{melodyMute}</div>
       </div>
-
-      {expandedMelody}
       </div>
       </div>
     </div>
@@ -1763,45 +1652,64 @@ function RadialScene({
 function Groovebox() {
   const queryClient = useQueryClient();
 
-  // Pattern state — check URL hash first for shared patterns
-  const urlDataRef = useRef(getPatternFromURL());
-  const [pattern, setPattern] = useState<PatternState>(() => {
-    const fromURL = urlDataRef.current;
-    if (fromURL) {
+  // Start from a shared link if there is one, else pick up where the last visit ended.
+  // Opening a shared link keeps the previous work one undo away.
+  const [start] = useState<StoredSession>(() => {
+    const stored = loadSession();
+    const shared = getPatternFromURL();
+    if (shared) {
       console.log("Groovebox: loaded pattern from shared URL");
-      clearPatternURL();
-      return fromURL.pattern;
+      return {
+        current: {
+          pattern: shared.pattern,
+          activePreset: "Shared Pattern",
+          canvasName: shared.presetName ?? "Shared Pattern",
+          currentPatternId: null,
+          scratchpad: shared.pattern,
+        },
+        undo: stored ? [...stored.undo, stored.current] : [],
+      };
     }
-    return applyPreset("Bosch Hellscape");
+    return stored ?? {
+      current: {
+        pattern: applyPreset("Bosch Hellscape"),
+        activePreset: "Bosch Hellscape",
+        canvasName: null,
+        currentPatternId: null,
+        scratchpad: null,
+      },
+      undo: [],
+    };
   });
-  const [activePreset, setActivePreset] = useState(() => {
-    return urlDataRef.current ? "Shared Pattern" : "Bosch Hellscape";
-  });
+  useEffect(() => { if (window.location.hash.startsWith("#p=")) clearPatternURL(); }, []);
+
+  const [pattern, setPattern] = useState<PatternState>(start.current.pattern);
+  const [activePreset, setActivePreset] = useState(start.current.activePreset);
   // Named canvas: replaces Blank Canvas in preset bar when set (from URL share or user rename)
-  const [canvasName, setCanvasName] = useState<string | null>(() => {
-    const d = urlDataRef.current;
-    return d ? (d.presetName ?? "Shared Pattern") : null;
-  });
+  const [canvasName, setCanvasName] = useState<string | null>(start.current.canvasName);
   const [isEditingCanvasName, setIsEditingCanvasName] = useState(false);
   const [saveFlash, setSaveFlash] = useState(false);
   // Scratchpad: stashes canvas pattern when switching to a built-in preset
-  const scratchpadRef = useRef<PatternState | null>(urlDataRef.current ? urlDataRef.current.pattern : null);
+  const scratchpadRef = useRef<PatternState | null>(start.current.scratchpad);
   const [saveReminder, setSaveReminder] = useState(false);
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [showLoadDialog, setShowLoadDialog] = useState(false);
   const [saveName, setSaveName] = useState("");
-  const [currentPatternId, setCurrentPatternId] = useState<number | null>(null);
+  const [currentPatternId, setCurrentPatternId] = useState<number | null>(start.current.currentPatternId);
   const [resetJitter, setResetJitter] = useState(0);
   const [showMelody, setShowMelody] = useState(true);
   const [showDrums, setShowDrums] = useState(true);
   const [audioState, setAudioState] = useState("uninitialized");
+  useEffect(() => {
+    engine.onStateChange = setAudioState;
+    return () => { engine.onStateChange = null; };
+  }, []);
 
   // Melody edit modes
   const [editMode, setEditMode] = useState<"note" | "chord" | "tie">("note");
   const [chordType, setChordType] = useState<ChordType>("triad");
   const [arpMode, setArpMode] = useState<ArpMode>("up");
   const [appView, setAppView] = useState<"classic" | "radial" | "director">("radial");
-  const [melodyExpanded, setMelodyExpanded] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [showHints, setShowHints] = useState(false);
   const [showGuide, setShowGuide] = useState(() => {
@@ -1817,26 +1725,69 @@ function Groovebox() {
     if (isPlaying) hasEverPlayed.current = true;
   }, [isPlaying]);
 
-  // Director personality sliders (-1 to 1, 0 = neutral/preset default)
-  const [directorValues, setDirectorValues] = useState({
-    mood: 0,       // maudlin (-1) ↔ irreverent (+1)
-    fidelity: 0,   // pristine (-1) ↔ corroded (+1)
-    space: 0,      // intimate (-1) ↔ cathedral (+1)
-    stability: 0,  // rigid (-1) ↔ elastic (+1)
-    intensity: 0,  // gentle (-1) ↔ violent (+1)
-  });
+  // ── History ──
+  // Undo restores the whole session, not just the pattern, so nothing comes back under the wrong name.
+  const sessionRef = useRef<Session>(start.current);
+  const historyRef = useRef<{ undo: Session[]; redo: Session[] }>({ undo: start.undo, redo: [] });
+  const [historyVersion, setHistoryVersion] = useState(0); // re-renders the buttons and triggers a save
 
-  // Undo history (stores snapshots of pattern state, max 30)
-  const patternRef = useRef(pattern);
-  useEffect(() => { patternRef.current = pattern; }, [pattern]);
-  const historyRef = useRef<PatternState[]>([]);
   const pushHistory = useCallback(() => {
-    historyRef.current = [...historyRef.current.slice(-29), structuredClone(patternRef.current)];
+    const { undo } = historyRef.current;
+    historyRef.current = { undo: [...undo.slice(-29), sessionRef.current], redo: [] };
+    setHistoryVersion(v => v + 1);
+  }, []);
+
+  const restoreSession = useCallback((session: Session) => {
+    sessionRef.current = session;
+    scratchpadRef.current = session.scratchpad;
+    setPattern(session.pattern);
+    setActivePreset(session.activePreset);
+    setCanvasName(session.canvasName);
+    setCurrentPatternId(session.currentPatternId);
+    setHistoryVersion(v => v + 1);
   }, []);
 
   const undo = useCallback(() => {
-    const prev = historyRef.current.pop();
-    if (prev) setPattern(prev);
+    const { undo, redo } = historyRef.current;
+    const previous = undo.at(-1);
+    if (!previous) return;
+    historyRef.current = { undo: undo.slice(0, -1), redo: [...redo, sessionRef.current] };
+    restoreSession(previous);
+  }, [restoreSession]);
+
+  const redo = useCallback(() => {
+    const { undo, redo } = historyRef.current;
+    const next = redo.at(-1);
+    if (!next) return;
+    historyRef.current = { undo: [...undo, sessionRef.current], redo: redo.slice(0, -1) };
+    restoreSession(next);
+  }, [restoreSession]);
+
+  /** Change the pattern as one undo step. */
+  const edit = useCallback((change: (prev: PatternState) => PatternState) => {
+    pushHistory();
+    setPattern(change);
+  }, [pushHistory]);
+
+  /** Change the pattern continuously. A whole drag, or one held key, is a single undo step. */
+  const gestureRef = useRef(false);
+  const adjust = useCallback((change: (prev: PatternState) => PatternState) => {
+    if (!gestureRef.current) {
+      gestureRef.current = true;
+      pushHistory();
+    }
+    setPattern(change);
+  }, [pushHistory]);
+  useEffect(() => {
+    const endGesture = () => { gestureRef.current = false; };
+    const onKey = (e: KeyboardEvent) => { if (!e.repeat) endGesture(); };
+    const pointerEvents = ["pointerdown", "pointerup", "pointercancel"] as const;
+    for (const name of pointerEvents) window.addEventListener(name, endGesture, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      for (const name of pointerEvents) window.removeEventListener(name, endGesture, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, []);
 
   // Fonts are loaded by FontLoader at the App level
@@ -1861,9 +1812,22 @@ function Groovebox() {
   if (isOnCanvas) {
     scratchpadRef.current = pattern;
   }
+  sessionRef.current = { pattern, activePreset, canvasName, currentPatternId, scratchpad: scratchpadRef.current };
+
+  // Save the session shortly after every change, and at once when the page is hidden or closed
+  useEffect(() => {
+    const save = () => saveSession({ current: sessionRef.current, undo: historyRef.current.undo });
+    const timer = setTimeout(save, 300);
+    window.addEventListener("pagehide", save);
+    return () => { clearTimeout(timer); window.removeEventListener("pagehide", save); };
+  }, [pattern, activePreset, canvasName, currentPatternId, historyVersion]);
 
   // Get the current preset's color scheme (customHue overrides when on Blank Canvas)
   const presetDef = PRESETS.find(p => p.name === activePreset) ?? PRESETS[0]!;
+  const presetEdited = useMemo(
+    () => !isOnCanvas && JSON.stringify(pattern) !== JSON.stringify(applyPreset(activePreset)),
+    [isOnCanvas, pattern, activePreset],
+  );
   const colorScheme = isOnCanvas && pattern.customHue != null
     ? hueToColorScheme(pattern.customHue)
     : presetDef.colorScheme;
@@ -1873,18 +1837,21 @@ function Groovebox() {
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches
   , []);
 
-  // Scale notes for the piano roll (2 octaves on desktop, 1 on touch devices)
+  // Rows of the piano roll: the scale over 2 octaves (1 on touch devices), stretched to cover
+  // every note in the pattern so nothing can sound without being visible.
   const melodyOctaves = isTouchDevice ? 1 : 2;
   const melodyNotes = useMemo(() => {
-    const notes: number[] = [];
-    const intervals = SCALES[pattern.scale] ?? SCALES.chromatic!;
-    for (let octave = melodyOctaves - 1; octave >= 0; octave--) {
-      for (let i = intervals.length - 1; i >= 0; i--) {
-        notes.push(pattern.rootNote + octave * 12 + intervals[i]!);
-      }
+    const { rootNote } = pattern;
+    const used = pattern.melodyTrack.steps.flatMap(step => step.active ? step.notes : []);
+    const octaveOf = (note: number) => Math.floor((note - rootNote) / 12);
+    const lowest = Math.min(0, ...used.map(octaveOf));
+    const highest = Math.max(melodyOctaves - 1, ...used.map(octaveOf));
+    const rows = new Set(used);
+    for (let octave = lowest; octave <= highest; octave++) {
+      for (const interval of SCALES[pattern.scale] ?? SCALES.chromatic!) rows.add(rootNote + octave * 12 + interval);
     }
-    return notes;
-  }, [pattern.scale, pattern.rootNote, melodyOctaves]);
+    return [...rows].sort((a, b) => b - a);
+  }, [pattern.scale, pattern.rootNote, pattern.melodyTrack.steps, melodyOctaves]);
 
   // Precompute melody row fingerprints once per steps change (not per render)
   const melodyFingerprints = useMemo(() => {
@@ -1903,24 +1870,26 @@ function Groovebox() {
     console.log("Groovebox: test tone triggered, audioState:", engine.getState());
   }, []);
 
-  // Keyboard shortcuts: space=play/stop, ctrl+z=undo
+  // Keyboard shortcuts: space=play/stop, ctrl+z=undo, ctrl+shift+z or ctrl+y=redo
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // Leave typing alone. Sliders are inputs too, but shortcuts must still work after touching one.
+      const target = e.target as HTMLElement;
+      if (target instanceof HTMLInputElement && target.type !== "range") return;
+      if (target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
       if (e.key === " " || e.code === "Space") {
         e.preventDefault();
-        if (isExportingRef.current) return; // Don't toggle during export
         if (isPlayingRef.current) { handleStop(); } else { void handlePlay(); }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === "z") {
+      const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && (key === "z" || key === "y")) {
         e.preventDefault();
-        undo();
+        if (key === "y" || e.shiftKey) redo(); else undo();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleStop, handlePlay, undo, isPlayingRef]);
+  }, [handleStop, handlePlay, undo, redo, isPlayingRef]);
 
   // Update engine when surreal params change
   useEffect(() => {
@@ -1935,80 +1904,17 @@ function Groovebox() {
     }
   }, [pattern.masterVolume]);
 
-  // ── Drag-guard: push undo history once per drag gesture ──
-  // Returns a function that calls pushHistory on the first invocation per drag,
-  // then auto-resets on pointerup/touchend/pointercancel/timeout.
-  const makeDragGuard = useCallback(() => {
-    const ref = { active: false };
-    return () => {
-      if (!ref.active) {
-        ref.active = true;
-        pushHistory();
-        const reset = () => { ref.active = false; };
-        window.addEventListener("pointerup", reset, { once: true });
-        window.addEventListener("touchend", reset, { once: true });
-        window.addEventListener("pointercancel", reset, { once: true });
-        setTimeout(reset, 3000);
-      }
-    };
-  }, [pushHistory]);
-
-  const guardSurreal = useMemo(() => makeDragGuard(), [makeDragGuard]);
-  const guardDirector = useMemo(() => makeDragGuard(), [makeDragGuard]);
-  const guardDrumVelocity = useMemo(() => makeDragGuard(), [makeDragGuard]);
-
   // ── Pattern mutations ──
   const updateSurreal = useCallback((key: keyof SurrealParams, value: number) => {
-    guardSurreal();
-    setPattern(prev => ({
-      ...prev,
-      surreal: { ...prev.surreal, [key]: value },
-    }));
-  }, [pushHistory]);
+    adjust(prev => ({ ...prev, surreal: { ...prev.surreal, [key]: value } }));
+  }, [adjust]);
 
-  // Map director personality sliders to surreal params
-  const applyDirectorValues = useCallback((values: typeof directorValues) => {
-    // Get the base surreal values from the current preset
-    const preset = PRESETS.find(p => p.name === activePreset);
-    const base = preset?.defaultState?.surreal ?? createDefaultPattern().surreal;
-
-    // Each director axis blends the surreal params
-    // Positive values push toward maximum, negative toward minimum
-    const clamp = (v: number) => Math.max(0, Math.min(1, v));
-
-    const surreal: SurrealParams = {
-      // Mood: maudlin(-1) = more grotesque/dark, irreverent(+1) = less grotesque/brighter
-      grotesqueness: clamp(base.grotesqueness + values.mood * -0.3),
-      // Fidelity: pristine(-1) = less decay, corroded(+1) = more decay
-      institutionalDecay: clamp(base.institutionalDecay + values.fidelity * 0.35),
-      // Space: intimate(-1) = less reverb, cathedral(+1) = more reverb
-      cosmicDread: clamp(base.cosmicDread + values.space * 0.4),
-      // Stability: rigid(-1) = less glitch, elastic(+1) = more glitch
-      digitalCorruption: clamp(base.digitalCorruption + values.stability * 0.25),
-      // Intensity: gentle(-1) = less tension, violent(+1) = more tension
-      visceralTension: clamp(base.visceralTension + values.intensity * 0.4),
-    };
-
-    setPattern(prev => ({ ...prev, surreal }));
-  }, [activePreset]);
-
-  const updateDirector = useCallback((key: keyof typeof directorValues, value: number) => {
-    guardDirector();
-    setDirectorValues(prev => {
-      const next = { ...prev, [key]: value };
-      applyDirectorValues(next);
-      return next;
-    });
-  }, [applyDirectorValues, guardDirector]);
-
-  // Reset director sliders when preset changes
-  const prevPresetRef = useRef(activePreset);
-  useEffect(() => {
-    if (prevPresetRef.current !== activePreset) {
-      prevPresetRef.current = activePreset;
-      setDirectorValues({ mood: 0, fidelity: 0, space: 0, stability: 0, intensity: 0 });
-    }
-  }, [activePreset]);
+  // Director sliders are centred on the preset's own moods
+  const directorBase = useMemo(() => applyPreset(activePreset).surreal, [activePreset]);
+  const director = (axis: DirectorAxis) => directorValue(axis, pattern.surreal, directorBase);
+  const updateDirector = useCallback((axis: DirectorAxis, value: number) => {
+    adjust(prev => ({ ...prev, surreal: moveDirector(axis, value, prev.surreal, directorBase) }));
+  }, [adjust, directorBase]);
 
   // Auto-dismiss save reminder after 4 seconds, or immediately when returning to canvas
   useEffect(() => {
@@ -2041,6 +1947,7 @@ function Groovebox() {
   }, []);
 
   const toggleDrumStep = useCallback((trackIdx: number, stepIdx: number) => {
+    setSelectedRing(trackIdx);
     pushHistory();
     updateDrumStep(trackIdx, stepIdx, step => ({ ...step, active: !step.active, accent: false }));
   }, [pushHistory, updateDrumStep]);
@@ -2052,6 +1959,7 @@ function Groovebox() {
 
   // Melody step toggle — handles note, chord, and tie modes
   const toggleMelodyStep = useCallback((stepIdx: number, noteIndex: number) => {
+    setSelectedRing("melody");
     pushHistory();
     setPattern(prev => {
       const steps = [...prev.melodyTrack.steps];
@@ -2104,31 +2012,53 @@ function Groovebox() {
     });
   }, [editMode, chordType, pushHistory]);
 
-  // Update velocity for a drum step (used by flower sequencer drag)
+  // Update velocity for a drum step (dragging a petal)
   const updateDrumVelocity = useCallback((trackIdx: number, stepIdx: number, velocity: number) => {
-    guardDrumVelocity();
-    updateDrumStep(trackIdx, stepIdx, step => step.active ? { ...step, velocity } : null);
-  }, [guardDrumVelocity, updateDrumStep]);
+    adjust(prev => ({
+      ...prev,
+      drumTracks: prev.drumTracks.map((track, t) => t !== trackIdx ? track : {
+        ...track,
+        steps: track.steps.map((step, i) => i === stepIdx && step.active ? { ...step, velocity } : step),
+      }),
+    }));
+  }, [adjust]);
 
   const toggleDrumMute = useCallback((trackIdx: number) => {
-    setPattern(prev => {
+    edit(prev => {
       const tracks = [...prev.drumTracks];
       const track = tracks[trackIdx];
       if (!track) return prev;
       tracks[trackIdx] = { ...track, muted: !track.muted };
       return { ...prev, drumTracks: tracks };
     });
-  }, []);
+  }, [edit]);
 
   const setDrumVolume = useCallback((trackIdx: number, volume: number) => {
-    setPattern(prev => {
+    adjust(prev => {
       const tracks = [...prev.drumTracks];
       const track = tracks[trackIdx];
       if (!track) return prev;
       tracks[trackIdx] = { ...track, volume };
       return { ...prev, drumTracks: tracks };
     });
-  }, []);
+  }, [adjust]);
+
+  // ── Rings ──
+  const [selectedRing, setSelectedRing] = useState<RingId>(0); // the last one touched
+  const turn = useCallback((id: RingId, by: number) => {
+    adjust(prev => changeRing(prev, id, ring => turnRing(ring, by)));
+  }, [adjust]);
+  const resize = useCallback((id: RingId, length: number) => {
+    edit(prev => changeRing(prev, id, ring => resizeRing(ring, length)));
+  }, [edit]);
+  const double = useCallback((id: RingId) => {
+    edit(prev => changeRing(prev, id, doubleRing));
+  }, [edit]);
+  const spread = useCallback((id: RingId, count?: number) => {
+    const { pattern: before } = sessionRef.current;
+    const after = changeRing(before, id, ring => spreadRing(ring, before.rootNote, count));
+    if (after !== before) edit(() => after); // already even: nothing to undo
+  }, [edit]);
 
   // ── Preset selection ──
   // Switch to a built-in preset (Bosch, Midnight, etc.) — stashes canvas if leaving it
@@ -2189,11 +2119,11 @@ function Groovebox() {
         arpMode,
         prev.scale,
         prev.rootNote,
-        prev.stepsPerBar,
+        prev.melodyTrack.steps.length,
       );
       return {
         ...prev,
-        melodyTrack: { ...prev.melodyTrack, steps: arpSteps },
+        melodyTrack: { ...prev.melodyTrack, steps: arpSteps, spare: undefined },
       };
     });
     console.log("Groovebox: arp generated, mode:", arpMode, "chord:", chordType);
@@ -2206,23 +2136,26 @@ function Groovebox() {
       ...prev,
       melodyTrack: {
         ...prev.melodyTrack,
-        steps: Array.from({ length: prev.stepsPerBar }, () => emptyMelodyStep()),
+        steps: prev.melodyTrack.steps.map(emptyMelodyStep),
+        spare: undefined,
       },
     }));
     console.log("Groovebox: melody cleared");
   }, [pushHistory]);
 
+  // Drag a note to a new pitch. Chords move as a whole and keep their shape.
   const updateMelodySpore = useCallback((stepIdx: number, note: number) => {
-    setPattern(prev => {
+    adjust(prev => {
       const steps = [...prev.melodyTrack.steps];
       const step = steps[stepIdx];
-      if (!step || !step.active) return prev;
-      steps[stepIdx] = { ...step, notes: [note] };
+      if (!step?.active || step.tie) return prev;
+      const notes = transposeInScale(step.notes, note, prev.rootNote, SCALES[prev.scale] ?? SCALES.chromatic!);
+      steps[stepIdx] = { ...step, notes };
       return { ...prev, melodyTrack: { ...prev.melodyTrack, steps } };
     });
-  }, []);
+  }, [adjust]);
 
-  // Toggle melody step on/off (for radial MelodyFlower)
+  // Toggle melody step on/off (for the radial MelodyRing)
   const toggleMelodyStepRadial = useCallback((stepIdx: number) => {
     pushHistory();
     setPattern(prev => {
@@ -2230,8 +2163,12 @@ function Groovebox() {
       const step = steps[stepIdx];
       if (!step) return prev;
       if (step.active) {
-        // Turn off
-        steps[stepIdx] = { ...step, active: false, notes: [], tie: false };
+        // Turn off, along with any steps that were holding this note
+        let i = stepIdx;
+        do {
+          steps[i] = { ...steps[i]!, active: false, notes: [], tie: false };
+          i = (i + 1) % steps.length;
+        } while (!step.tie && i !== stepIdx && steps[i]!.active && steps[i]!.tie);
       } else {
         // Turn on with a default note from the scale
         const scaleInts = SCALES[prev.scale] ?? SCALES.chromatic!;
@@ -2243,12 +2180,16 @@ function Groovebox() {
     });
   }, [pushHistory]);
 
+  const setMelodyVolume = useCallback((volume: number) => {
+    adjust(prev => ({ ...prev, melodyTrack: { ...prev.melodyTrack, volume } }));
+  }, [adjust]);
+
   const toggleMelodyMute = useCallback(() => {
-    setPattern(prev => ({
+    edit(prev => ({
       ...prev,
       melodyTrack: { ...prev.melodyTrack, muted: !prev.melodyTrack.muted },
     }));
-  }, []);
+  }, [edit]);
 
   // ── Randomize pattern ──
   const [randomTarget, setRandomTarget] = useState<"all" | "drums" | "melody" | "effects">("all");
@@ -2257,6 +2198,7 @@ function Groovebox() {
     ...prev,
     drumTracks: prev.drumTracks.map(track => ({
       ...track,
+      spare: undefined,
       steps: track.steps.map(() => ({
         active: Math.random() > 0.65,
         velocity: 0.5 + Math.random() * 0.5,
@@ -2268,7 +2210,7 @@ function Groovebox() {
   const randomizeMelody = useCallback((prev: PatternState) => {
     const scaleInts = SCALES[prev.scale] ?? SCALES.chromatic!;
     const newSteps: MelodyStep[] = [];
-    for (let i = 0; i < prev.stepsPerBar; i++) {
+    for (let i = 0; i < prev.melodyTrack.steps.length; i++) {
       const roll = Math.random();
       if (roll > 0.7 && i > 0 && newSteps[i - 1]?.active) {
         newSteps.push({ active: true, notes: [], velocity: 0.7, slide: false, tie: true });
@@ -2288,7 +2230,7 @@ function Groovebox() {
         newSteps.push(emptyMelodyStep());
       }
     }
-    return { ...prev, melodyTrack: { ...prev.melodyTrack, steps: newSteps } };
+    return { ...prev, melodyTrack: { ...prev.melodyTrack, steps: newSteps, spare: undefined } };
   }, []);
 
   const randomizeEffects = useCallback((prev: PatternState) => ({
@@ -2361,6 +2303,7 @@ function Groovebox() {
         handleStop();
         try {
           const data = JSON.parse(result.pattern.data) as PatternState;
+          pushHistory();
           setPattern(data);
           setActivePreset(result.pattern.preset);
           setCurrentPatternId(result.pattern.id);
@@ -2390,50 +2333,20 @@ function Groovebox() {
 
   // ── Export ──
   const [isExportingAudio, setIsExportingAudio] = useState(false);
-  const isExportingRef = useRef(false);
 
   const handleExportWav = useCallback(async () => {
     if (isExportingAudio) return;
     setIsExportingAudio(true);
-    isExportingRef.current = true;
     try {
-      await engine.init();
-      await engine.resume();
-      engine.updateSurrealParams(pattern.surreal);
-      engine.setMasterVolume(pattern.masterVolume);
-
-      const graph = engine.getAudioGraph();
-      if (!graph) {
-        console.error("Export: audio graph not available");
-        setIsExportingAudio(false);
-        return;
-      }
-
-      // Start playback if not already playing — always restart from step 0
-      // so the exported loop starts cleanly at the bar boundary
-      const wasPlaying = isPlayingRef.current;
-      if (wasPlaying) handleStop();
-      // Small delay to let stop settle, then start fresh
-      await new Promise(r => setTimeout(r, 50));
-      await handlePlay();
-
-      const duration = loopDurationMs(pattern);
-      console.log("Export: recording WAV audio, duration:", duration, "ms");
-      const wavBlob = await recordOneLoop(graph.ctx, graph.limiter, duration);
-
-      // Stop after recording unless user was already playing
-      if (!wasPlaying) handleStop();
-
-      const presetSlug = activePreset.toLowerCase().replace(/\s+/g, "-");
-      downloadBlob(wavBlob, `symphonia-${presetSlug}.wav`);
-      console.log("Export: WAV download triggered,", wavBlob.size, "bytes");
+      const wav = await exportWav(pattern);
+      downloadBlob(wav, `symphonia-${activePreset.toLowerCase().replace(/\s+/g, "-")}.wav`);
+      console.log("Export: WAV download triggered,", wav.size, "bytes");
     } catch (err) {
       console.error("Export audio failed:", err);
     } finally {
       setIsExportingAudio(false);
-      isExportingRef.current = false;
     }
-  }, [isExportingAudio, pattern, activePreset, handlePlay, handleStop, isPlayingRef]);
+  }, [isExportingAudio, pattern, activePreset]);
 
   const handleExportMidi = useCallback(() => {
     const midi = exportMidi(pattern);
@@ -2464,6 +2377,12 @@ function Groovebox() {
     colorScheme.accent, "#ff6644", "#ffcc00", "#ff44aa",
     "#8844ff", "#44aaff", "#44ffaa", "#ff8844",
   ], [colorScheme.accent]);
+
+  const ringColor = selectedRing === "melody" ? "#22d3ee" : drumColors[selectedRing] ?? colorScheme.accent;
+  // Classic lines every row up on the same steps, so shorter rings leave a gap at the end
+  const drumColumns = Math.max(...pattern.drumTracks.map(track => track.steps.length));
+  const melodyColumns = Math.max(pattern.stepsPerBar, pattern.melodyTrack.steps.length);
+  const melodyNow = isPlaying && currentStep >= 0 ? currentStep % pattern.melodyTrack.steps.length : -1;
 
   // Count active notes per step for the step status bar
   const stepNoteCount = useMemo(() => pattern.melodyTrack.steps.map(s =>
@@ -2617,7 +2536,7 @@ function Groovebox() {
                   </span>
                 )
               ) : (
-                <span>{activePreset}</span>
+                <span>{activePreset}{presetEdited ? " (edited)" : ""}</span>
               )}
               {saveFlash && <span className="text-green-500 mx-1 animate-pulse">saved!</span>}
               <span className="text-neutral-700 mx-1">|</span>{pattern.tempo} bpm
@@ -2675,6 +2594,26 @@ function Groovebox() {
             <div className="flex flex-wrap gap-1.5 items-center">
               <button
                 type="button"
+                onClick={undo}
+                disabled={historyRef.current.undo.length === 0}
+                className="p-2 rounded bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 transition-colors cursor-default min-w-[40px] min-h-[40px] flex items-center justify-center"
+                title="Undo"
+                aria-label="Undo"
+              >
+                <Undo2 size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={redo}
+                disabled={historyRef.current.redo.length === 0}
+                className="p-2 rounded bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 transition-colors cursor-default min-w-[40px] min-h-[40px] flex items-center justify-center"
+                title="Redo"
+                aria-label="Redo"
+              >
+                <Redo2 size={15} />
+              </button>
+              <button
+                type="button"
                 onClick={() => { setSaveName(canvasName ?? ""); setShowSaveDialog(true); }}
                 className="p-2 rounded bg-neutral-800 hover:bg-neutral-700 transition-colors cursor-default min-w-[40px] min-h-[40px] flex items-center justify-center"
                 title="Save pattern"
@@ -2698,10 +2637,10 @@ function Groovebox() {
                     ? "bg-amber-900/40 text-amber-400 border border-amber-700/50 animate-pulse"
                     : "bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
                 }`}
-                title="Export one loop as audio"
+                title="Export one seamless loop as audio"
               >
-                <Download size={13} />
-                {isExportingAudio ? "REC..." : "AUDIO"}
+                <Download size={13} className="hidden sm:block" />
+                {isExportingAudio ? "RENDERING" : "AUDIO"}
               </button>
               <button
                 type="button"
@@ -2709,7 +2648,7 @@ function Groovebox() {
                 className="flex items-center gap-1 px-2.5 py-2 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[10px] md:text-xs font-bold tracking-wider uppercase cursor-default min-h-[40px] transition-all"
                 title="Export drums & melody as MIDI file"
               >
-                <Download size={13} />
+                <Download size={13} className="hidden sm:block" />
                 MIDI
               </button>
               <button
@@ -2722,7 +2661,7 @@ function Groovebox() {
                 }`}
                 title="Copy shareable link to clipboard"
               >
-                <Link size={13} />
+                <Link size={13} className="hidden sm:block" />
                 {shareStatus === "copied" ? "COPIED!" : "SHARE"}
               </button>
             </div>
@@ -2784,11 +2723,10 @@ function Groovebox() {
           <button
             type="button"
             aria-label={isPlaying ? "Stop playback" : "Start playback"}
-            disabled={isExportingAudio}
             onClick={isPlaying ? handleStop : handlePlay}
             className={`flex items-center gap-2 px-5 py-2.5 rounded font-bold text-sm tracking-wider uppercase cursor-default transition-all min-h-[44px] ${
               !isPlaying && audioState === "suspended" ? "animate-pulse" : ""
-            } ${isExportingAudio ? "opacity-50 pointer-events-none" : ""}`}
+            }`}
             style={{
               backgroundColor: isPlaying ? "#ff2200" : colorScheme.accent,
               boxShadow: `0 0 15px ${isPlaying ? "#ff220066" : colorScheme.glow}44`,
@@ -2807,7 +2745,7 @@ function Groovebox() {
               max={300}
               step={1}
               value={pattern.tempo}
-              onChange={(e) => setPattern(prev => ({ ...prev, tempo: Number(e.target.value) }))}
+              onChange={(e) => adjust(prev => ({ ...prev, tempo: Number(e.target.value) }))}
               aria-label="Tempo in BPM"
               className="transport-slider w-20"
             />
@@ -2822,7 +2760,7 @@ function Groovebox() {
               min={0}
               max={100}
               value={pattern.masterVolume * 100}
-              onChange={(e) => setPattern(prev => ({ ...prev, masterVolume: Number(e.target.value) / 100 }))}
+              onChange={(e) => adjust(prev => ({ ...prev, masterVolume: Number(e.target.value) / 100 }))}
               aria-label="Master volume"
               className="transport-slider w-16"
             />
@@ -2854,7 +2792,7 @@ function Groovebox() {
               min={0}
               max={100}
               value={pattern.swing * 100}
-              onChange={(e) => setPattern(prev => ({ ...prev, swing: Number(e.target.value) / 100 }))}
+              onChange={(e) => adjust(prev => ({ ...prev, swing: Number(e.target.value) / 100 }))}
               aria-label="Swing amount"
               className="transport-slider w-16"
             />
@@ -2869,7 +2807,7 @@ function Groovebox() {
                 max={360}
                 step={1}
                 value={pattern.customHue ?? 0}
-                onChange={(e) => setPattern(prev => ({ ...prev, customHue: Number(e.target.value) }))}
+                onChange={(e) => adjust(prev => ({ ...prev, customHue: Number(e.target.value) }))}
                 aria-label="Color hue"
                 className="transport-slider hue-slider w-20"
               />
@@ -2880,7 +2818,7 @@ function Groovebox() {
             <span className="text-[10px] md:text-xs text-neutral-500 tracking-wider uppercase">SCALE</span>
             <select
               value={pattern.scale}
-              onChange={(e) => setPattern(prev => ({ ...prev, scale: e.target.value }))}
+              onChange={(e) => edit(prev => ({ ...prev, scale: e.target.value }))}
               className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs"
             >
               {Object.entries(SCALE_NAMES).map(([key, name]) => (
@@ -2943,7 +2881,8 @@ function Groovebox() {
             <button
               key={preset.name}
               type="button"
-              onClick={() => { if (activePreset !== preset.name) selectPreset(preset.name); }}
+              onClick={() => { if (activePreset !== preset.name || presetEdited) selectPreset(preset.name); }}
+              title={activePreset === preset.name && presetEdited ? "Edited. Press to go back to the original" : undefined}
               className={`px-3 py-1.5 rounded text-[11px] md:text-sm font-bold tracking-wider uppercase border transition-all cursor-default ${
                 activePreset === preset.name
                   ? "border-white/30 text-white"
@@ -2955,7 +2894,7 @@ function Groovebox() {
                 boxShadow: `0 0 10px ${preset.colorScheme.glow}33`,
               } : undefined}
             >
-              {preset.name}
+              {preset.name}{activePreset === preset.name && presetEdited ? " *" : ""}
             </button>
           ))}
 
@@ -2981,11 +2920,23 @@ function Groovebox() {
           <div className="px-4 pb-2">
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] md:text-xs text-neutral-500 font-mono tracking-wide">
               <span><span className="text-neutral-400">center</span> drag handles to shape effects</span>
-              <span><span className="text-neutral-400">flowers</span> tap petals to toggle, drag to set volume</span>
-              <span><span className="text-neutral-400">outer ring</span> tap nodes to toggle, drag to change pitch</span>
+              <span><span className="text-neutral-400">flowers</span> tap petals to toggle, pull out for louder, drag around to turn</span>
+              <span><span className="text-neutral-400">outer ring</span> tap nodes to toggle, pull out for higher, drag around to turn</span>
             </div>
           </div>
         )}
+        <div className="sticky top-0 z-20 px-4 py-2" style={{ backgroundColor: colorScheme.bg }}>
+          <RingBar
+            pattern={pattern}
+            selected={selectedRing}
+            color={ringColor}
+            onSelect={setSelectedRing}
+            onTurn={turn}
+            onResize={resize}
+            onDouble={double}
+            onSpread={spread}
+          />
+        </div>
         <div
           key={`jitter-${resetJitter}`}
           style={resetJitter > 0 ? { animation: "resetJitter 0.4s ease-out" } : undefined}
@@ -2999,13 +2950,14 @@ function Groovebox() {
             beatPulse={beatPulse}
             onUpdateSurreal={updateSurreal}
             onToggleDrumStep={toggleDrumStep}
+            onSetDrumVelocity={updateDrumVelocity}
             onToggleDrumMute={toggleDrumMute}
             onDragMelodyPitch={updateMelodySpore}
             onToggleMelodyStep={toggleMelodyStepRadial}
             onToggleMelodyMute={toggleMelodyMute}
-            melodyExpanded={melodyExpanded}
-            onExpandMelody={setMelodyExpanded}
-            surreal={pattern.surreal}
+            onTurnRing={turn}
+            onSelectRing={setSelectedRing}
+            selectedRing={selectedRing}
           />
         </div>
       </>)}
@@ -3028,40 +2980,55 @@ function Groovebox() {
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-x-4 gap-y-1">
           <SurrealSlider
             label="Grotesqueness"
-            sublabel="distortion / detuning / harmonic chaos"
+            sublabel="folding, vowels and extra limbs"
             value={pattern.surreal.grotesqueness}
             onChange={(v) => updateSurreal("grotesqueness", v)}
             color="#ff3322"
           />
           <SurrealSlider
             label="Inst. Decay"
-            sublabel="lo-fi degradation / filter sweep"
+            sublabel="tape wobble, chewed tape and worn hits"
             value={pattern.surreal.institutionalDecay}
             onChange={(v) => updateSurreal("institutionalDecay", v)}
             color="#aa66ff"
           />
           <SurrealSlider
             label="Digital Corruption"
-            sublabel="glitch / stutter / pitch chaos"
+            sublabel="misreads, stutters and wrong notes"
             value={pattern.surreal.digitalCorruption}
             onChange={(v) => updateSurreal("digitalCorruption", v)}
             color="#00ff88"
           />
           <SurrealSlider
             label="Visceral Tension"
-            sublabel="envelope sharpness / resonance"
+            sublabel="winds up every bar, lets go on beat one"
             value={pattern.surreal.visceralTension}
             onChange={(v) => updateSurreal("visceralTension", v)}
             color="#ffaa00"
           />
           <SurrealSlider
             label="Cosmic Dread"
-            sublabel="reverb / delay / pitch shift"
+            sublabel="vast, dark and sinking"
             value={pattern.surreal.cosmicDread}
             onChange={(v) => updateSurreal("cosmicDread", v)}
             color="#4488ff"
           />
         </div>
+      </div>
+
+      {/* ── Rings ── */}
+      <div className="mx-4 mb-2 border-t border-neutral-800/50" />
+      <div className="px-4 pb-2">
+          <RingBar
+            pattern={pattern}
+            selected={selectedRing}
+            color={ringColor}
+            onSelect={setSelectedRing}
+            onTurn={turn}
+            onResize={resize}
+            onDouble={double}
+            onSpread={spread}
+          />
       </div>
 
       {/* ── Drum Sequencer ── */}
@@ -3077,7 +3044,7 @@ function Groovebox() {
             DRUM MACHINE
           </button>
           {showDrums && (<>
-            <span className="text-[9px] text-neutral-600 italic">8 steps (loops 2x per bar) · hold for accent</span>
+            <span className="text-[9px] text-neutral-600 italic">hold for accent</span>
             <button
               type="button"
               onClick={randomizeDrumsInline}
@@ -3095,11 +3062,11 @@ function Groovebox() {
             <div className="flex items-center gap-[2px]">
               <div className="w-10 flex-shrink-0" />
               <div className="w-8 flex-shrink-0" />
-              {Array.from({ length: pattern.drumTracks[0]?.steps.length ?? 8 }, (_, i) => (
+              {Array.from({ length: drumColumns }, (_, i) => (
                 <div
                   key={i}
                   className={`flex-1 text-center text-[8px] font-mono min-w-0 ${
-                    (currentStep % (pattern.drumTracks[0]?.steps.length ?? 8)) === i && isPlaying ? "text-white" : "text-neutral-700"
+                    (currentStep % drumColumns) === i && isPlaying ? "text-white" : "text-neutral-700"
                   }`}
                 >
                   {i + 1}
@@ -3141,6 +3108,7 @@ function Groovebox() {
                     />
                   </div>
                 ))}
+                {Array.from({ length: drumColumns - track.steps.length }, (_, i) => <div key={`gap-${i}`} className="flex-1 min-w-0" />)}
               </div>
             ))}
           </div>
@@ -3162,16 +3130,22 @@ function Groovebox() {
           </button>
           <button
             type="button"
-            onClick={() => setPattern(prev => ({
-              ...prev,
-              melodyTrack: { ...prev.melodyTrack, muted: !prev.melodyTrack.muted },
-            }))}
+            onClick={toggleMelodyMute}
             className={`text-[9px] font-bold tracking-wider px-2 py-0.5 rounded cursor-default ${
               pattern.melodyTrack.muted ? "text-neutral-700 bg-neutral-900" : "text-cyan-400 bg-cyan-900/30"
             }`}
           >
             {pattern.melodyTrack.muted ? "MUTED" : "ON"}
           </button>
+          <input
+            type="range"
+            min={0} max={1} step={0.05}
+            value={pattern.melodyTrack.volume}
+            onChange={(e) => setMelodyVolume(parseFloat(e.target.value))}
+            className="w-20 h-3 accent-cyan-500 opacity-60 hover:opacity-100 transition-opacity cursor-default"
+            aria-label="Melody volume"
+            title={`Volume: ${Math.round(pattern.melodyTrack.volume * 100)}%`}
+          />
           <button
             type="button"
             onClick={randomizeMelodyInline}
@@ -3237,7 +3211,7 @@ function Groovebox() {
                 <button
                   key={mode}
                   type="button"
-                  onClick={() => setPattern(prev => ({ ...prev, synthMode: mode }))}
+                  onClick={() => edit(prev => ({ ...prev, synthMode: mode }))}
                   className={`px-2 py-0.5 rounded text-[9px] font-bold tracking-wider uppercase cursor-default transition-all ${
                     pattern.synthMode === mode ? "bg-cyan-900/40 text-cyan-400" : "text-neutral-600 hover:text-neutral-400"
                   }`}
@@ -3283,7 +3257,7 @@ function Groovebox() {
                 onChange={(e) => {
                   const newPitchClass = parseInt(e.target.value);
                   const currentOctave = Math.floor(pattern.rootNote / 12);
-                  setPattern(prev => ({ ...prev, rootNote: currentOctave * 12 + newPitchClass }));
+                  edit(prev => ({ ...prev, rootNote: currentOctave * 12 + newPitchClass }));
                 }}
                 className="bg-neutral-800 text-[10px] text-neutral-300 rounded px-1 py-0.5 cursor-default border-none outline-none"
               >
@@ -3293,7 +3267,7 @@ function Groovebox() {
               </select>
               <button
                 type="button"
-                onClick={() => setPattern(prev => ({ ...prev, rootNote: Math.max(24, prev.rootNote - 12) }))}
+                onClick={() => edit(prev => ({ ...prev, rootNote: Math.max(24, prev.rootNote - 12) }))}
                 className="px-1.5 py-0.5 text-[10px] bg-neutral-800 rounded cursor-default"
               >
                 -
@@ -3303,7 +3277,7 @@ function Groovebox() {
               </span>
               <button
                 type="button"
-                onClick={() => setPattern(prev => ({ ...prev, rootNote: Math.min(84, prev.rootNote + 12) }))}
+                onClick={() => edit(prev => ({ ...prev, rootNote: Math.min(84, prev.rootNote + 12) }))}
                 className="px-1.5 py-0.5 text-[10px] bg-neutral-800 rounded cursor-default"
               >
                 +
@@ -3331,19 +3305,20 @@ function Groovebox() {
                 <div
                   key={i}
                   className={`flex-1 text-center text-[7px] font-mono min-w-0 ${
-                    i === currentStep && isPlaying ? "text-white" : info === "T" ? "text-amber-500/60" : info ? "text-cyan-500/60" : "text-neutral-800"
+                    i === melodyNow ? "text-white" : info === "T" ? "text-amber-500/60" : info ? "text-cyan-500/60" : "text-neutral-800"
                   }`}
                 >
                   {info || "\u00B7"}
                 </div>
               ))}
+              {Array.from({ length: melodyColumns - stepNoteCount.length }, (_, i) => <div key={`gap-${i}`} className="flex-1 min-w-0" />)}
             </div>
 
             <div
               className="melody-grid space-y-[1px] overflow-hidden rounded border border-neutral-800 p-1"
-              style={{ "--current-step": isPlaying ? currentStep : -1 } as React.CSSProperties}
+              style={{ "--current-step": melodyNow } as React.CSSProperties}
             >
-              <style>{`.melody-grid .melody-step[data-step="${isPlaying ? currentStep : -1}"] { box-shadow: inset 0 0 0 1px rgba(103, 232, 249, 0.4); }`}</style>
+              <style>{`.melody-grid .melody-step[data-step="${melodyNow}"] { box-shadow: inset 0 0 0 1px rgba(103, 232, 249, 0.4); }`}</style>
               {melodyNotes.map(noteIdx => (
                 <MelodyRow
                   key={noteIdx}
@@ -3351,6 +3326,7 @@ function Groovebox() {
                   noteName={noteName(noteIdx)}
                   fingerprint={melodyFingerprints.get(noteIdx) ?? ""}
                   steps={pattern.melodyTrack.steps}
+                  columns={melodyColumns}
                   onToggle={toggleMelodyStep}
                   isBlackKey={isBlackKey(noteIdx)}
                   editMode={editMode}
@@ -3388,19 +3364,19 @@ function Groovebox() {
           </div>
 
           <div className="space-y-6">
-            <DirectorSlider leftLabel="Maudlin" rightLabel="Irreverent" value={directorValues.mood}
+            <DirectorSlider leftLabel="Maudlin" rightLabel="Irreverent" value={director("mood")}
               onChange={(v) => updateDirector("mood", v)}
               lowText="Heavy, dark, serious" midText="Balanced tone" highText="Bright, playful, light" />
-            <DirectorSlider leftLabel="Pristine" rightLabel="Corroded" value={directorValues.fidelity}
+            <DirectorSlider leftLabel="Pristine" rightLabel="Corroded" value={director("fidelity")}
               onChange={(v) => updateDirector("fidelity", v)}
               lowText="Crystal clear, digital, hi-fi" midText="Natural fidelity" highText="Worn, lo-fi, degraded" />
-            <DirectorSlider leftLabel="Intimate" rightLabel="Cathedral" value={directorValues.space}
+            <DirectorSlider leftLabel="Intimate" rightLabel="Cathedral" value={director("space")}
               onChange={(v) => updateDirector("space", v)}
               lowText="Close, dry, right here" midText="Natural room" highText="Vast, echoing, somewhere else" />
-            <DirectorSlider leftLabel="Rigid" rightLabel="Elastic" value={directorValues.stability}
+            <DirectorSlider leftLabel="Rigid" rightLabel="Elastic" value={director("stability")}
               onChange={(v) => updateDirector("stability", v)}
               lowText="Locked, precise, mechanical" midText="Steady but alive" highText="Wobbly, drifting, unpredictable" />
-            <DirectorSlider leftLabel="Gentle" rightLabel="Violent" value={directorValues.intensity}
+            <DirectorSlider leftLabel="Gentle" rightLabel="Violent" value={director("intensity")}
               onChange={(v) => updateDirector("intensity", v)}
               lowText="Soft, smooth, rounded" midText="Even-tempered" highText="Sharp, aggressive, biting" />
           </div>
@@ -3409,11 +3385,7 @@ function Groovebox() {
           <div className="mt-6 flex justify-center">
             <button
               type="button"
-              onClick={() => {
-                const reset = { mood: 0, fidelity: 0, space: 0, stability: 0, intensity: 0 };
-                setDirectorValues(reset);
-                applyDirectorValues(reset);
-              }}
+              onClick={() => edit(prev => ({ ...prev, surreal: directorBase }))}
               className="px-4 py-2 rounded text-[10px] font-bold tracking-widest uppercase cursor-default text-neutral-600 border border-neutral-800 hover:text-neutral-400 hover:border-neutral-700 transition-all"
             >
               Reset sliders
@@ -3443,7 +3415,7 @@ function Groovebox() {
         >
           How to play
         </button>
-        <span className="text-[9px] text-neutral-700 tracking-wider">space = play/stop &nbsp; ctrl+z = undo</span>
+        <span className="text-[9px] text-neutral-700 tracking-wider">space = play/stop &nbsp; ctrl+z = undo &nbsp; ctrl+shift+z = redo</span>
         <span className="text-[9px] text-neutral-700 tracking-wider">
           Built by{" "}
           <a href="https://www.apophenia.blog/" target="_blank" rel="noopener noreferrer" className="text-neutral-500 hover:text-neutral-300 underline underline-offset-2 transition-colors">Dash Wieland</a>
@@ -3478,11 +3450,11 @@ function Groovebox() {
               </div>
               <div>
                 <span className="text-sm font-bold tracking-wider uppercase" style={{ color: colorScheme.accent }}>3. Shape the sound </span>
-                <strong className="text-neutral-300">Radial:</strong> Drag the center blob to warp effects. Tap flower petals for drums. Tap/drag the outer ring for melody.
+                <strong className="text-neutral-300">Radial:</strong> Drag the center blob to warp effects. Tap flower petals for drums and the outer ring for melody. Pull a step out for louder or higher, and drag around a ring to turn it.
               </div>
               <div>
                 <span className="text-sm font-bold tracking-wider uppercase" style={{ color: colorScheme.accent }}>4. Go deeper </span>
-                <strong className="text-neutral-300">Classic</strong> gives you a grid sequencer. <strong className="text-neutral-300">Director</strong> lets you shape the sound with personality sliders.
+                <strong className="text-neutral-300">Classic</strong> gives you a grid sequencer. In both, give rings different numbers of steps and they drift apart and meet again. <strong className="text-neutral-300">Director</strong> lets you shape the sound with personality sliders.
               </div>
               <div className="border-t border-neutral-800 pt-2 text-sm text-neutral-500">
                 <span className="text-neutral-300">Space</span> play/stop &nbsp; <span className="text-neutral-300">?</span> hints &nbsp; <span className="text-neutral-300">Ctrl+Z</span> undo &nbsp; <span className="text-neutral-300">Long-press</span> accent

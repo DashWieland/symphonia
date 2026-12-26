@@ -1,5 +1,10 @@
 import type { PatternState } from "./types";
 import { DRUM_VOICES } from "./types";
+import { AudioEngine } from "./audio-engine";
+import { TAPE_SECONDS } from "./mood-rack";
+import { seededRandom } from "./helpers";
+import { heldSteps } from "./rings";
+import { exportSteps, scheduleStep, stepSeconds, swingFraction } from "./schedule";
 
 function writeString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) {
@@ -58,86 +63,88 @@ export function encodeWav(
 }
 
 // ──────────────────────────────────────────────
-// Audio recording (one loop) — captures raw PCM → WAV
+// Audio export (one loop), rendered offline
 // ──────────────────────────────────────────────
 
+const EXPORT_RATE = 44100;
+const TAIL_SECONDS = 10; // longest reverb and echo tail worth keeping
+const LEAD_FRAMES = 4410; // room for hits that drift ahead of the first beat
+// How late the engine's output is: two compressors looking 6ms ahead, and the tape path
+const LATENCY_FRAMES = 2 * Math.floor(0.006 * EXPORT_RATE) + Math.floor(TAPE_SECONDS * EXPORT_RATE);
+
+const JOIN_FRAMES = Math.round(0.005 * EXPORT_RATE);
+
+/** Cut `length` samples from `start`, blending the last few into what came just before `start`.
+ *  Playing the result on repeat then runs from its end into its beginning without a tick. */
+export function cutLoop(source: Float32Array, start: number, length: number): Float32Array {
+  const loop = source.slice(start, start + length);
+  for (let i = 1; i <= JOIN_FRAMES; i++) {
+    const blend = 1 - (i - 1) / JOIN_FRAMES;
+    loop[length - i] = loop[length - i]! * (1 - blend) + source[start - i]! * blend;
+  }
+  return loop;
+}
+
 /**
- * Record one loop of audio as a WAV file by capturing raw PCM samples
- * from the audio engine's output via ScriptProcessorNode.
+ * Render exactly one loop: until every ring is back where it started. It first plays the end of
+ * the loop until the reverb and echo have settled, so that tail is already ringing at the start
+ * and the file joins to itself. `loops` keeps more than one pass. With `reroll` they are not
+ * identical: every bar rolls its own glitches, as live playback does.
  */
-export function recordOneLoop(
-  ctx: AudioContext,
-  sourceNode: AudioNode,
-  durationMs: number,
-): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const numChannels = 2; // stereo
-    const sampleRate = ctx.sampleRate;
-    const bufferSize = 4096;
-    const totalDuration = durationMs + 500; // extra for reverb/delay tails
-    const totalFrames = Math.ceil((totalDuration / 1000) * sampleRate);
-    const totalInterleavedSamples = totalFrames * numChannels;
+export async function renderLoop(pattern: PatternState, loops = 1, reroll = false): Promise<{ samples: Float32Array; sampleRate: number }> {
+  const stepLength = stepSeconds(pattern);
+  const steps = exportSteps(pattern);
+  const loopFrames = Math.round(steps * stepLength * EXPORT_RATE);
+  const { stepsPerBar } = pattern;
+  const barLength = stepsPerBar * stepLength;
+  const settlingBars = Math.ceil(TAIL_SECONDS / barLength); // the end of the loop, played before it starts
+  const firstBeat = LEAD_FRAMES / EXPORT_RATE + settlingBars * barLength;
+  const start = Math.round(firstBeat * EXPORT_RATE) + LATENCY_FRAMES;
+  const keptFrames = loops * loopFrames;
 
-    // Collect interleaved stereo samples
-    const allSamples = new Float32Array(totalInterleavedSamples);
-    let samplesWritten = 0;
-    let resolved = false;
+  const ctx = new OfflineAudioContext(2, start + keptFrames, EXPORT_RATE);
+  const engine = new AudioEngine();
+  await engine.init(ctx);
+  engine.setLoop(loopFrames / EXPORT_RATE);
+  engine.updateSurrealParams(pattern.surreal);
+  engine.setMasterVolume(pattern.masterVolume);
 
-    function finish() {
-      if (resolved) return;
-      resolved = true;
-      try { sourceNode.disconnect(processor); } catch { /* ok */ }
-      try { processor.disconnect(); } catch { /* ok */ }
-
-      const trimmed = allSamples.subarray(0, samplesWritten);
-      const wavBlob = encodeWav(trimmed, sampleRate, numChannels);
-      console.log(`WAV recording complete: ${samplesWritten / numChannels} frames, ${wavBlob.size} bytes`);
-      resolve(wavBlob);
+  // Every bar rolls its dice from its own seed, so it glitches the same way each time the loop comes round
+  const seed = 1 + Math.floor(Math.random() * 2147000000);
+  const bars = steps / stepsPerBar;
+  // One bar more than we keep: a hit on beat one can drift back across the join
+  const scheduleBar = (bar: number) => {
+    const pass = Math.floor(bar / bars);
+    const barInLoop = bar - pass * bars;
+    engine.random = seededRandom(1 + (seed + (reroll ? bar + settlingBars : barInLoop) * 7919) % 2147483646);
+    const barStart = firstBeat + (pass * loopFrames) / EXPORT_RATE + barInLoop * barLength;
+    for (let step = 0; step < stepsPerBar; step++) {
+      scheduleStep(engine, pattern, barInLoop * stepsPerBar + step, barStart + (step + swingFraction(pattern, step)) * stepLength);
     }
+  };
+  for (let bar = -settlingBars; bar <= loops * bars; bar++) {
+    // Pause a bar ahead to add each bar. Adding them all at the start makes a long loop many times slower
+    // to render, because every waiting note costs time. Browsers without this pause get them all at once.
+    const pauseAt = firstBeat + (bar - 1) * barLength;
+    if (pauseAt <= 0 || typeof ctx.suspend !== "function") scheduleBar(bar);
+    else void ctx.suspend(pauseAt).then(() => { scheduleBar(bar); void ctx.resume(); });
+  }
 
-    // ScriptProcessorNode is deprecated but universally supported and simple for
-    // one-shot capture. AudioWorklet would be overkill here since we only use
-    // this briefly during export, not during live playback.
-    let processor: ScriptProcessorNode;
-    try {
-      processor = ctx.createScriptProcessor(bufferSize, numChannels, numChannels);
-    } catch (err) {
-      reject(new Error(`Failed to create audio processor: ${err}`));
-      return;
-    }
+  const rendered = await ctx.startRendering();
+  const left = cutLoop(rendered.getChannelData(0), start, keptFrames);
+  const right = cutLoop(rendered.getChannelData(1), start, keptFrames);
+  const samples = new Float32Array(keptFrames * 2);
+  for (let i = 0; i < keptFrames; i++) {
+    samples[i * 2] = left[i]!;
+    samples[i * 2 + 1] = right[i]!;
+  }
+  return { samples, sampleRate: EXPORT_RATE };
+}
 
-    processor.onaudioprocess = (e: AudioProcessingEvent) => {
-      if (samplesWritten >= totalInterleavedSamples) return;
-
-      const left = e.inputBuffer.getChannelData(0);
-      const right = e.inputBuffer.getChannelData(1);
-
-      for (let i = 0; i < left.length; i++) {
-        // Need room for both left AND right sample before writing either
-        if (samplesWritten + 1 >= totalInterleavedSamples) break;
-        allSamples[samplesWritten++] = left[i]!;
-        allSamples[samplesWritten++] = right[i]!;
-      }
-
-      // Resolve early if we've captured enough samples (audio clock may
-      // run ahead of wall clock, so this prevents unnecessary waiting)
-      if (samplesWritten >= totalInterleavedSamples) {
-        finish();
-      }
-    };
-
-    // Tap into the source node (limiter output)
-    sourceNode.connect(processor);
-    processor.connect(ctx.destination); // processor must be connected to work
-
-    console.log(`WAV recording started, will capture ${totalDuration}ms (${totalFrames} frames per channel)`);
-
-    // Wall-clock safety timeout — ensures we always resolve even if
-    // audio processing stalls or runs slower than real time
-    setTimeout(() => {
-      finish();
-    }, totalDuration + 2000); // generous extra margin
-  });
+/** Render one loop to a WAV file. */
+export async function exportWav(pattern: PatternState): Promise<Blob> {
+  const { samples, sampleRate } = await renderLoop(pattern);
+  return encodeWav(samples, sampleRate, 2);
 }
 
 // ──────────────────────────────────────────────
@@ -212,16 +219,14 @@ function buildConductorTrack(pattern: PatternState): ArrayBuffer {
   return wrapTrackChunk(events);
 }
 
-/** Apply swing offset: odd-numbered steps get pushed forward.
- *  Matches playback formula: swing * stepDuration * 0.33 for odd steps.
- *  swing=0 means no offset, swing=1 means maximum triplet-feel push. */
-function swungTick(step: number, ticksPerStep: number, swing: number): number {
-  const baseTick = step * ticksPerStep;
-  if (step % 2 === 1 && swing > 0) {
-    const swingOffset = Math.round(swing * ticksPerStep * 0.33);
-    return baseTick + swingOffset;
-  }
-  return baseTick;
+/** Tick a step starts on, with the same swing as playback. */
+function swungTick(pattern: PatternState, step: number, ticksPerStep: number): number {
+  return Math.round((step + swingFraction(pattern, step)) * ticksPerStep);
+}
+
+/** Close a track at the end of the loop, so it loops at the right length in a DAW. */
+function endTrack(events: number[], pattern: PatternState, currentTick: number, ticksPerStep: number) {
+  addMetaEvent(events, Math.max(0, exportSteps(pattern) * ticksPerStep - currentTick), 0x2F, []);
 }
 
 function buildDrumTrack(pattern: PatternState, ticksPerStep: number): ArrayBuffer {
@@ -240,14 +245,13 @@ function buildDrumTrack(pattern: PatternState, ticksPerStep: number): ArrayBuffe
     if (!voice) continue;
     const midiNote = DRUM_MIDI_MAP[voice.voice] ?? 36;
 
-    // Drum tracks may have fewer steps than stepsPerBar (e.g. 8 steps looping 2x in a 16-step bar)
-    // Repeat the pattern to fill the full bar for MIDI export
-    for (let s = 0; s < pattern.stepsPerBar; s++) {
+    // Each ring repeats at its own length until they all meet again
+    for (let s = 0; s < exportSteps(pattern); s++) {
       const step = track.steps[s % track.steps.length];
       if (!step || !step.active) continue;
       const velocity = Math.round(step.velocity * (step.accent ? 127 : 100));
       drumEvents.push({
-        tick: swungTick(s, ticksPerStep, pattern.swing),
+        tick: swungTick(pattern, s, ticksPerStep),
         note: midiNote,
         velocity: Math.min(127, velocity),
       });
@@ -284,8 +288,7 @@ function buildDrumTrack(pattern: PatternState, ticksPerStep: number): ArrayBuffe
     currentTick = ev.tick;
   }
 
-  // End of track
-  addMetaEvent(events, 0, 0x2F, []);
+  endTrack(events, pattern, currentTick, ticksPerStep);
 
   return wrapTrackChunk(events);
 }
@@ -302,36 +305,26 @@ function buildMelodyTrack(pattern: PatternState, ticksPerStep: number): ArrayBuf
   events.push(0xC0, 80); // channel 1, program 80 (0-indexed)
 
   if (track.muted) {
-    addMetaEvent(events, 0, 0x2F, []);
+    endTrack(events, pattern, 0, ticksPerStep);
     return wrapTrackChunk(events);
   }
 
   // Collect note events with proper durations (handle ties)
   const noteEvents: { tick: number; notes: number[]; velocity: number; duration: number }[] = [];
 
-  for (let s = 0; s < track.steps.length; s++) {
-    const step = track.steps[s];
+  for (let s = 0; s < exportSteps(pattern); s++) {
+    const step = track.steps[s % track.steps.length];
     if (!step || !step.active || step.tie) continue;
     if (step.notes.length === 0) continue;
 
-    // Calculate duration including ties (wraps across bar boundary)
-    let duration = 1;
-    for (let t = 1; t < track.steps.length; t++) {
-      const idx = (s + t) % track.steps.length;
-      const nextStep = track.steps[idx];
-      if (nextStep && nextStep.active && nextStep.tie) {
-        duration++;
-      } else {
-        break;
-      }
-    }
+    const duration = heldSteps(track.steps, s % track.steps.length);
 
     // Calculate swung start and end ticks for accurate duration
-    // Cap at bar end so looping MIDI doesn't overshoot
-    const barEndTick = track.steps.length * ticksPerStep;
-    const startTick = swungTick(s, ticksPerStep, pattern.swing);
-    const rawEndTick = swungTick(s + duration, ticksPerStep, pattern.swing);
-    const endTick = Math.min(rawEndTick, barEndTick);
+    // Cap at the loop's end so looping MIDI doesn't overshoot
+    const loopEndTick = exportSteps(pattern) * ticksPerStep;
+    const startTick = swungTick(pattern, s, ticksPerStep);
+    const rawEndTick = swungTick(pattern, s + duration, ticksPerStep);
+    const endTick = Math.min(rawEndTick, loopEndTick);
 
     noteEvents.push({
       tick: startTick,
@@ -372,8 +365,7 @@ function buildMelodyTrack(pattern: PatternState, ticksPerStep: number): ArrayBuf
     currentTick = ev.tick;
   }
 
-  // End of track
-  addMetaEvent(events, 0, 0x2F, []);
+  endTrack(events, pattern, currentTick, ticksPerStep);
 
   return wrapTrackChunk(events);
 }
@@ -430,11 +422,4 @@ export function downloadBlob(blob: Blob, filename: string) {
   document.body.removeChild(a);
   // Delay revocation so the browser has time to start the download
   setTimeout(() => URL.revokeObjectURL(url), 10000);
-}
-
-/** Calculate the duration of one loop in milliseconds */
-export function loopDurationMs(pattern: PatternState): number {
-  const stepsPerBeat = 4;
-  const beats = pattern.stepsPerBar / stepsPerBeat;
-  return (beats / pattern.tempo) * 60 * 1000;
 }

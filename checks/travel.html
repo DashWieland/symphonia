@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<meta charset="utf-8"><title>Symphonia slider travel</title>
+<style>body{background:#0f0e0c;color:#e8e0d0;font:14px/1.6 monospace;padding:24px}.fail{color:#e08a6a}</style>
+<!-- Is every part of each mood slider worth using? One mood at a time, the other four at zero.
+     Add ?preset=VHS or ?mood=dread to narrow it. -->
+<h1>Slider travel</h1>
+<p>dB of difference from the slider at zero, at each position. Then loudness change, and the background between hits.</p>
+<pre id="out">Rendering…</pre>
+<script type="module">
+import { render, loudness, difference, background } from "./measure.js";
+import { PRESETS, applyPreset } from "/src/presets.ts";
+
+const MOODS = ["grotesqueness", "institutionalDecay", "digitalCorruption", "visceralTension", "cosmicDread"];
+const STOPS = [0.1, 0.25, 0.5, 0.75, 1];
+const EARLY = 0.2, HALF = 0.45, LATE = 0.7; // share of the full change that must have arrived by 25, 50 and 75
+const HISS = -24;                           // dB, loudest allowed background between hits with Decay up
+const VOLUME = 3;
+const query = new URLSearchParams(location.search), only = query.get("preset"), onlyMood = query.get("mood") ?? "";
+const results = [], out = document.getElementById("out"), f = v => v.toFixed(1).padStart(5);
+
+for (const { name } of PRESETS) {
+  if (name === "Blank Canvas" || (only && !name.includes(only))) continue;
+  const at = (mood, v) => { const p = applyPreset(name); MOODS.forEach(m => { p.surreal[m] = m === mood ? v : 0; }); return p; };
+  const none = await render(at("", 0)), base = await loudness(none);
+  for (const mood of MOODS.filter(m => m.toLowerCase().includes(onlyMood))) {
+    const travel = [], louder = [], back = [];
+    for (const v of STOPS) {
+      const r = await render(at(mood, v));
+      travel.push(difference(none, r)); louder.push((await loudness(r)) - base); back.push(background(r));
+    }
+    const full = travel[4], share = travel.map(t => t / full);
+    const problems = [];
+    if (share[1] < EARLY || share[2] < HALF || share[3] < LATE) problems.push("uneven");
+    if (louder.some(l => Math.abs(l) > VOLUME)) problems.push("volume");
+    if (mood === "institutionalDecay" && Math.max(...back) > Math.max(HISS, background(none) + 4)) problems.push("hiss");
+    results.push({ name, mood, ok: !problems.length, travel, louder, back });
+    out.innerHTML = results.map(r => `<span class="${r.ok ? "" : "fail"}">${r.ok ? "ok  " : "FAIL"} ${r.name.slice(0, 12).padEnd(12)} ${r.mood.slice(0, 11).padEnd(11)} ${r.travel.map(f).join("")} | ${r.louder.map(f).join("")} | ${r.back.map(f).join("")}</span>`).join("\n");
+    results.at(-1).problems = problems.join();
+  }
+}
+window.results = results;
+</script>
