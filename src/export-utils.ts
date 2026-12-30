@@ -2,9 +2,9 @@ import type { PatternState } from "./types";
 import { DRUM_VOICES } from "./types";
 import { AudioEngine } from "./audio-engine";
 import { TAPE_SECONDS } from "./mood-rack";
-import { seededRandom } from "./helpers";
+import { player, setRoom } from "./player";
 import { heldSteps } from "./rings";
-import { exportSteps, scheduleStep, stepSeconds, swingFraction } from "./schedule";
+import { exportSteps, stepSeconds, swingFraction } from "./schedule";
 
 function writeString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) {
@@ -58,7 +58,6 @@ export function encodeWav(
     offset += 2;
   }
 
-  console.log(`WAV encoded: ${samples.length} samples, ${numChannels}ch, ${sampleRate}Hz, ${buffer.byteLength} bytes`);
   return new Blob([buffer], { type: "audio/wav" });
 }
 
@@ -89,7 +88,7 @@ export function cutLoop(source: Float32Array, start: number, length: number): Fl
  * Render exactly one loop: until every ring is back where it started. It first plays the end of
  * the loop until the reverb and echo have settled, so that tail is already ringing at the start
  * and the file joins to itself. `loops` keeps more than one pass. With `reroll` they are not
- * identical: every bar rolls its own glitches, as live playback does.
+ * identical: every bar rolls its own glitches, which the checks use to measure what a mood does on average.
  */
 export async function renderLoop(pattern: PatternState, loops = 1, reroll = false): Promise<{ samples: Float32Array; sampleRate: number }> {
   const stepLength = stepSeconds(pattern);
@@ -106,20 +105,20 @@ export async function renderLoop(pattern: PatternState, loops = 1, reroll = fals
   const engine = new AudioEngine();
   await engine.init(ctx);
   engine.setLoop(loopFrames / EXPORT_RATE);
-  engine.updateSurrealParams(pattern.surreal);
+  setRoom(engine, pattern);
   engine.setMasterVolume(pattern.masterVolume);
 
-  // Every bar rolls its dice from its own seed, so it glitches the same way each time the loop comes round
-  const seed = 1 + Math.floor(Math.random() * 2147000000);
+  const play = player(engine, { reroll: reroll ? Math.floor(Math.random() * 1000) : undefined });
   const bars = steps / stepsPerBar;
   // One bar more than we keep: a hit on beat one can drift back across the join
   const scheduleBar = (bar: number) => {
     const pass = Math.floor(bar / bars);
     const barInLoop = bar - pass * bars;
-    engine.random = seededRandom(1 + (seed + (reroll ? bar + settlingBars : barInLoop) * 7919) % 2147483646);
     const barStart = firstBeat + (pass * loopFrames) / EXPORT_RATE + barInLoop * barLength;
     for (let step = 0; step < stepsPerBar; step++) {
-      scheduleStep(engine, pattern, barInLoop * stepsPerBar + step, barStart + (step + swingFraction(pattern, step)) * stepLength);
+      // Rerolled bars have to count on, or the same bar would roll the same dice. The rings don't mind: they come round with the loop
+      const count = (reroll ? bar + settlingBars * bars : barInLoop) * stepsPerBar + step;
+      play(pattern, count, barStart + (step + swingFraction(pattern, count)) * stepLength);
     }
   };
   for (let bar = -settlingBars; bar <= loops * bars; bar++) {

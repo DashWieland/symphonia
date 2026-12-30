@@ -1,192 +1,88 @@
-import type { PatternState, SynthMode } from "./types";
-import { createDefaultPattern, emptyMelodyStep } from "./presets";
+import type { DrumStep, MelodyStep } from "./types";
+import type { LoopSet } from "./pattern-text";
+import { fromOldPattern, knownPreset, packSet, unpackSet } from "./pattern-text";
+import { MOOD_KEYS } from "./moods";
+import { emptyMelodyStep } from "./presets";
 
-// Compact URL encoding for pattern sharing
-// Format: base64-encoded JSON with abbreviated keys to minimize URL length
+// A link holds a whole loop, all four scenes of it, in the part after the #, which never leaves the browser.
+// "#s=" is the packed text of pattern-text.ts, compressed. "#p=" is the older kind that held one pattern.
 
-interface CompactPattern {
-  t: number;   // tempo
-  sw: number;  // swing
-  sc: string;  // scale
-  rn: number;  // rootNote
-  sm: string;  // synthMode
-  mv: number;  // masterVolume
-  su: number[]; // surreal [grot, decay, corrupt, tension, dread]
-  d: string[];  // drum tracks: each is a compact string encoding
-  m: string;    // melody track: compact string encoding
-  dm: number;  // drum mute bitmask
-  mm: number;  // melody muted (0/1)
-  dv: number[]; // drum volumes
-  mo: number;  // melody octave
-  mlv: number; // melody volume
-  ch?: number; // customHue (0-360)
-  pn?: string; // preset name for shared patterns
+async function through(bytes: Uint8Array<ArrayBuffer>, change: CompressionStream | DecompressionStream) {
+  const stream = new Blob([bytes]).stream().pipeThrough(change);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-function encodeDrumTrack(steps: PatternState["drumTracks"][0]["steps"]): string {
-  // Each step: 2 chars — velocity hex (0-F) + flags (active bit 0, accent bit 1)
-  return steps.map(s => {
-    const vel = Math.round(s.velocity * 15).toString(16);
-    const flags = (s.active ? 1 : 0) | (s.accent ? 2 : 0);
-    return vel + flags.toString(16);
-  }).join("");
+const toBase64 = (bytes: Uint8Array) => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(""));
+const fromBase64 = (text: string) => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
+/** The part of a link after the #. */
+export async function encodeLink(set: LoopSet): Promise<string> {
+  const packed = await through(new TextEncoder().encode(packSet(set)), new CompressionStream("deflate-raw"));
+  return `s=${toBase64(packed).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
 }
 
-function decodeDrumTrack(encoded: string): PatternState["drumTracks"][0]["steps"] {
-  const steps = [];
-  for (let i = 0; i < encoded.length; i += 2) {
-    const vel = parseInt(encoded[i] ?? "7", 16) / 15;
-    const flags = parseInt(encoded[i + 1] ?? "0", 16);
-    steps.push({
-      active: (flags & 1) !== 0,
-      velocity: vel,
-      accent: (flags & 2) !== 0,
-    });
-  }
-  return steps;
-}
-
-function encodeMelodyTrack(steps: PatternState["melodyTrack"]["steps"]): string {
-  // Each step: variable length, separated by ','
-  // Format: flags(hex) + notes(midi, joined by '+') + 'v' + velocity_hex
-  return steps.map(s => {
-    const flags = (s.active ? 1 : 0) | (s.slide ? 2 : 0) | (s.tie ? 4 : 0);
-    if (!s.active) return flags.toString(16);
-    const notes = s.notes.join("+");
-    const vel = Math.round(s.velocity * 15).toString(16);
-    return `${flags.toString(16)}${notes}v${vel}`;
-  }).join(",");
-}
-
-function decodeMelodyTrack(encoded: string): PatternState["melodyTrack"]["steps"] {
-  return encoded.split(",").map(part => {
-    if (part.length === 0) return emptyMelodyStep();
-    const flags = parseInt(part[0] ?? "0", 16);
-    const active = (flags & 1) !== 0;
-    const slide = (flags & 2) !== 0;
-    const tie = (flags & 4) !== 0;
-
-    if (!active) return { active, notes: [], velocity: 0.7, slide, tie };
-
-    const rest = part.slice(1);
-    const vIdx = rest.lastIndexOf("v");
-    if (vIdx === -1) return { active, notes: [], velocity: 0.7, slide, tie };
-
-    const noteStr = rest.slice(0, vIdx);
-    const velHex = rest.slice(vIdx + 1);
-    const notes = noteStr.length > 0 ? noteStr.split("+").map(Number).filter(n => !isNaN(n)) : [];
-    const velocity = parseInt(velHex || "b", 16) / 15;
-
-    return { active, notes, velocity, slide, tie };
-  });
-}
-
-export function encodePatternToHash(pattern: PatternState, presetName?: string): string {
-  const compact: CompactPattern = {
-    t: pattern.tempo,
-    sw: Math.round(pattern.swing * 100) / 100,
-    sc: pattern.scale,
-    rn: pattern.rootNote,
-    sm: pattern.synthMode,
-    mv: Math.round(pattern.masterVolume * 100) / 100,
-    su: [
-      Math.round(pattern.surreal.grotesqueness * 100) / 100,
-      Math.round(pattern.surreal.institutionalDecay * 100) / 100,
-      Math.round(pattern.surreal.digitalCorruption * 100) / 100,
-      Math.round(pattern.surreal.visceralTension * 100) / 100,
-      Math.round(pattern.surreal.cosmicDread * 100) / 100,
-    ],
-    d: pattern.drumTracks.map(t => encodeDrumTrack(t.steps)),
-    m: encodeMelodyTrack(pattern.melodyTrack.steps),
-    dm: pattern.drumTracks.reduce((mask, t, i) => mask | (t.muted ? (1 << i) : 0), 0),
-    mm: pattern.melodyTrack.muted ? 1 : 0,
-    dv: pattern.drumTracks.map(t => Math.round(t.volume * 100) / 100),
-    mo: pattern.melodyTrack.octave,
-    mlv: Math.round(pattern.melodyTrack.volume * 100) / 100,
-    ...(pattern.customHue != null ? { ch: pattern.customHue } : {}),
-    ...(presetName ? { pn: presetName } : {}),
-  };
-
-  const json = JSON.stringify(compact);
-  // Unicode-safe base64 encoding via TextEncoder
-  const bytes = new TextEncoder().encode(json);
-  const binary = Array.from(bytes, b => String.fromCharCode(b)).join("");
-  return btoa(binary);
-}
-
-export function decodePatternFromHash(hash: string): { pattern: PatternState; presetName?: string } | null {
+/** Read what a link holds. Null if it isn't a loop, or is damaged. */
+export async function decodeLink(hash: string): Promise<LoopSet | null> {
+  const text = hash.replace(/^#/, "");
   try {
-    const binary = atob(hash);
-    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-    const json = new TextDecoder().decode(bytes);
-    const compact: CompactPattern = JSON.parse(json);
-    const base = createDefaultPattern();
-
-    // Validate essential fields exist
-    if (typeof compact.t !== "number" || !compact.sc || !Array.isArray(compact.su)) {
-      console.log("URL sharing: invalid pattern data");
-      return null;
-    }
-
-    const surreal = {
-      grotesqueness: compact.su[0] ?? 0.15,
-      institutionalDecay: compact.su[1] ?? 0.1,
-      digitalCorruption: compact.su[2] ?? 0,
-      visceralTension: compact.su[3] ?? 0.3,
-      cosmicDread: compact.su[4] ?? 0.2,
-    };
-
-    const drumTracks = base.drumTracks.map((baseTrack, i) => ({
-      ...baseTrack,
-      steps: compact.d[i] ? decodeDrumTrack(compact.d[i]) : baseTrack.steps,
-      muted: (compact.dm & (1 << i)) !== 0,
-      volume: compact.dv[i] ?? 0.8,
-    }));
-
-    const melodySteps = compact.m ? decodeMelodyTrack(compact.m) : base.melodyTrack.steps;
-
-    return {
-      pattern: {
-        ...base,
-        tempo: compact.t,
-        swing: compact.sw ?? 0,
-        scale: compact.sc,
-        rootNote: compact.rn ?? 48,
-        synthMode: (compact.sm as SynthMode) ?? "subtractive",
-        masterVolume: compact.mv ?? 0.7,
-        surreal,
-        drumTracks,
-        melodyTrack: {
-          steps: melodySteps,
-          muted: compact.mm === 1,
-          volume: compact.mlv ?? 0.7,
-          octave: compact.mo ?? 0,
-        },
-        ...(compact.ch != null ? { customHue: compact.ch } : {}),
-      },
-      presetName: compact.pn,
-    };
-  } catch (e) {
-    console.log("URL sharing: failed to decode pattern from hash", e);
+    if (text.startsWith("p=")) return decodeOldLink(decodeURIComponent(text.slice(2)));
+    if (!text.startsWith("s=")) return null;
+    const bytes = fromBase64(text.slice(2).replaceAll("-", "+").replaceAll("_", "/"));
+    return unpackSet(new TextDecoder().decode(await through(bytes, new DecompressionStream("deflate-raw"))));
+  } catch {
     return null;
   }
 }
 
-export function getPatternFromURL(): { pattern: PatternState; presetName?: string } | null {
-  const hash = window.location.hash.slice(1); // remove '#'
-  if (!hash || !hash.startsWith("p=")) return null;
-  const encoded = hash.slice(2); // remove 'p='
-  return decodePatternFromHash(decodeURIComponent(encoded));
+export const isLoopLink = (hash: string) => /^#[ps]=/.test(hash);
+
+// ── Links made before scenes ──
+
+interface OldLink {
+  t: number;    // tempo
+  sw?: number;  // swing
+  sc: string;   // scale
+  rn?: number;  // rootNote
+  sm?: string;  // synthMode
+  mv?: number;  // masterVolume
+  su: number[]; // the moods, in the order of MOOD_KEYS
+  d: string[];  // drums: two characters a step, loudness 0-F then flags (1 active, 2 accent)
+  m: string;    // melody: steps between commas, flags (1 active, 2 slide, 4 tie) + notes joined by "+" + "v" + loudness
+  dm: number;   // muted drums, one bit each
+  mm?: number;  // melody muted
+  dv: number[]; // drum volumes
+  mlv?: number; // melody volume
+  pn?: string;  // the preset it started from
 }
 
-export function setPatternToURL(pattern: PatternState, presetName?: string) {
-  const encoded = encodePatternToHash(pattern, presetName);
-  const url = new URL(window.location.href);
-  url.hash = `p=${encoded}`;
-  // Use replaceState to avoid polluting browser history on every change
-  window.history.replaceState(null, "", url.toString());
+function oldDrumSteps(text: string): DrumStep[] {
+  return (text.match(/../g) ?? []).map(([loud, flags]) => {
+    const bits = parseInt(flags!, 16);
+    return { active: (bits & 1) !== 0, velocity: parseInt(loud!, 16) / 15, accent: (bits & 2) !== 0 };
+  });
 }
 
-export function clearPatternURL() {
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+function oldMelodySteps(text: string): MelodyStep[] {
+  return text.split(",").map(part => {
+    const bits = parseInt(part[0] ?? "0", 16);
+    const [notes = "", loud = "b"] = part.slice(1).split("v");
+    if (!(bits & 1)) return emptyMelodyStep();
+    return {
+      active: true, slide: (bits & 2) !== 0, tie: (bits & 4) !== 0,
+      notes: notes ? notes.split("+").map(Number) : [],
+      velocity: parseInt(loud || "b", 16) / 15,
+    };
+  });
+}
+
+function decodeOldLink(text: string): LoopSet | null {
+  const o = JSON.parse(new TextDecoder().decode(fromBase64(text))) as OldLink;
+  if (typeof o.t !== "number" || !o.sc || !Array.isArray(o.su) || !Array.isArray(o.d)) return null;
+  const pattern = fromOldPattern({
+    tempo: o.t, swing: o.sw, scale: o.sc, rootNote: o.rn, synthMode: o.sm, masterVolume: o.mv,
+    surreal: Object.fromEntries(MOOD_KEYS.map((key, i) => [key, o.su[i]])),
+    drumTracks: o.d.map((steps, i) => ({ steps: oldDrumSteps(steps), muted: (o.dm & (1 << i)) !== 0, volume: o.dv?.[i] })),
+    melodyTrack: { steps: oldMelodySteps(o.m), muted: o.mm === 1, volume: o.mlv },
+  });
+  return { scenes: [{ pattern, preset: knownPreset(o.pn) }, null, null, null], cur: 0, name: "" };
 }

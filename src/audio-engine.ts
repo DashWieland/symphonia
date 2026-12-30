@@ -1,4 +1,6 @@
+import type { Break } from "./schedule";
 import type { SurrealParams, DrumVoice, SynthMode } from "./types";
+import { SHARED } from "./moods";
 import { MoodRack } from "./mood-rack";
 
 // How fast a melody note fades once its written length is over (time constant, seconds).
@@ -53,8 +55,12 @@ type SynthMappedParams = ReturnType<typeof mapSurrealToSynth>;
 /** Brings the three synth voices to the same loudness against the drums (checks/moods.html). */
 const VOICE_LEVEL: Record<SynthMode, number> = { subtractive: 1, fm: 0.38, pluck: 1 };
 
+type Sends = { room: GainNode; closet: GainNode; echo: GainNode; slap: GainNode };
+type Channel = { rack: MoodRack; panners: Map<DrumVoice, StereoPannerNode>; compressor: DynamicsCompressorNode; dry: GainNode; sends: Sends };
+
 export class AudioEngine {
-  private ctx: BaseAudioContext | null = null;
+  // voice.ts borrows ctx, synthParams and rack to shape the melody's voice around each note
+  ctx: BaseAudioContext | null = null;
   private masterGain: GainNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private limiter: DynamicsCompressorNode | null = null; // hard limiter before output
@@ -65,9 +71,16 @@ export class AudioEngine {
   private reverbGain: GainNode | null = null;
   private delayGain: GainNode | null = null;
   private dryGain: GainNode | null = null;
-  private analyser: AnalyserNode | null = null;
+  // Moods placed on single steps choose what goes INTO the reverb and echo, so a tail rings on over the clean steps after it
+  private sends: Sends | null = null;
+  private spaces: Record<keyof Sends, AudioNode> | null = null;
+  // Most rings share one channel. A ring with moods of its own gets a channel of its own, made the first time it's needed
+  private shared: Channel | null = null;
+  private readonly channels = new Map<number, Channel>();
+  private loop = 0;
+  private depth = 0; // the Dread slider, which sets the size of the room
 
-  private synthParams = mapSurrealToSynth({
+  synthParams = mapSurrealToSynth({
     grotesqueness: 0.15,
     institutionalDecay: 0.1,
     digitalCorruption: 0.0,
@@ -81,12 +94,7 @@ export class AudioEngine {
   private noiseBufferLong: AudioBuffer | null = null;   // ~0.4s for open hat/cymbal
   private distortionCurveCache = new Map<number, Float32Array<ArrayBuffer>>();
   private lastReverbSize = -1;
-  // Reusable Uint8Array for analyser data — avoids allocation per frame
-  private analyserFreqData: Uint8Array<ArrayBuffer> | null = null;
-  private analyserWaveData: Uint8Array<ArrayBuffer> | null = null;
-  private rack: MoodRack | null = null; // what the moods do to the whole sound
-  // Track last param values to skip redundant setTargetAtTime calls
-  private lastParamSnapshot = { reverbGain: -1, delayTime: -1, delayFeedback: -1, compression: -1 };
+  rack: MoodRack | null = null; // what the moods do to the whole sound
   // Stereo panner per drum voice — persistent nodes created on init
   private drumPanners = new Map<DrumVoice, StereoPannerNode>();
   // Pan positions: kick/snare center, others spread across stereo field
@@ -103,17 +111,15 @@ export class AudioEngine {
 
   /** Source of randomness for glitches. WAV export swaps in a seeded one so every pass of the loop is identical. */
   random: () => number = Math.random;
+  /** Told whenever a mood breaks what a ring was meant to play. Only the picture listens. */
+  broke?: (what: Break) => void;
 
   /** Called whenever the browser starts, suspends or interrupts audio. */
   onStateChange: ((state: string) => void) | null = null;
 
   /** Pass an OfflineAudioContext to render to a file instead of the speakers. */
   async init(context?: BaseAudioContext) {
-    if (this.ctx) {
-      console.log("AudioEngine: already initialized, state:", this.ctx.state);
-      return;
-    }
-    console.log("AudioEngine: initializing");
+    if (this.ctx) return;
     if (context) {
       this.ctx = context;
     } else {
@@ -123,7 +129,7 @@ export class AudioEngine {
     this.ctx.onstatechange = () => this.onStateChange?.(this.getState());
 
     // ── Gain staging ──
-    // Sources -> mood rack -> compressor (tame dynamics) -> dry/wet split -> masterGain -> limiter -> analyser -> output
+    // Sources -> mood rack -> compressor (tame dynamics) -> dry/wet split -> masterGain -> limiter -> output
     // Goal: never clip at output regardless of effect settings
 
     this.masterGain = this.ctx.createGain();
@@ -162,10 +168,6 @@ export class AudioEngine {
     this.limiter.release.value = 0.05;   // quick release to avoid pumping
 
     // Analyser for visualizations
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 256;
-    this.analyserFreqData = new Uint8Array(this.analyser.frequencyBinCount) as Uint8Array<ArrayBuffer>;
-    this.analyserWaveData = new Uint8Array(this.analyser.frequencyBinCount) as Uint8Array<ArrayBuffer>;
 
     // Reverb (convolver with generated impulse)
     this.reverbNode = this.ctx.createConvolver();
@@ -193,13 +195,27 @@ export class AudioEngine {
     this.dryGain = this.ctx.createGain();
     this.dryGain.gain.value = 0.75; // dry + reverb + delay ≈ 0.75 + 0.2 + 0.15 = 1.1
 
-    // Routing: compressor -> dry/wet split -> masterGain -> limiter -> analyser -> output
+    // Routing: compressor -> dry/wet split -> masterGain -> limiter -> output
     this.compressor.connect(this.dryGain);
     this.dryGain.connect(this.masterGain);
-    this.compressor.connect(this.reverbNode);
+    const { ctx, compressor } = this;
+    const send = (to: AudioNode, value: number) => {
+      const g = ctx.createGain();
+      g.gain.value = value;
+      compressor.connect(g).connect(to);
+      return g;
+    };
+    const closet = this.ctx.createConvolver(); // the small room and the single echo that clean steps use
+    closet.buffer = this.createReverbImpulse(1.05, 3.76, 0.085);
+    closet.connect(this.reverbGain);
+    const slap = this.ctx.createDelay(0.5);
+    slap.delayTime.value = 0.1;
+    slap.connect(this.delayGain);
+    this.sends = { room: send(this.reverbNode, 1), closet: send(closet, 0), echo: send(this.delayNode, 1), slap: send(slap, 0) };
+    this.spaces = { room: this.reverbNode, closet, echo: this.delayNode, slap };
+    this.shared = { rack: this.rack, panners: this.drumPanners, compressor: this.compressor, dry: this.dryGain, sends: this.sends };
     this.reverbNode.connect(this.reverbGain);
     this.reverbGain.connect(this.masterGain);
-    this.compressor.connect(this.delayNode);
     this.delayNode.connect(this.delayFeedback);
     this.delayFeedback.connect(this.delayFilter); // feedback goes through highpass
     this.delayFilter.connect(delayDulling);
@@ -207,10 +223,8 @@ export class AudioEngine {
     this.delayNode.connect(this.delayGain);
     this.delayGain.connect(this.masterGain);
     this.masterGain.connect(this.limiter);
-    this.limiter.connect(this.analyser);
-    this.analyser.connect(this.ctx.destination);
+    this.limiter.connect(this.ctx.destination);
 
-    console.log("AudioEngine: initialized successfully");
   }
 
   // Create a reusable noise buffer (generated once, played many times)
@@ -243,52 +257,81 @@ export class AudioEngine {
     return buffer;
   }
 
-  /** `drifting` marks the small automatic wobble during playback. It moves every live
-   *  parameter but never rebuilds the reverb, which would cut off the ringing tail. */
-  updateSurrealParams(surreal: SurrealParams, drifting = false) {
-    this.synthParams = mapSurrealToSynth(surreal);
-    if (!this.ctx) return;
-    this.rack?.setMoods(surreal);
+  /** Where a ring's sound goes: its own channel if it has moods of its own, otherwise the one the rest share. */
+  private channel(ring: number): Channel | null {
+    if (ring === SHARED || !this.ctx || !this.spaces || !this.masterGain) return this.shared;
+    let own = this.channels.get(ring);
+    if (own) return own;
+    const { ctx, spaces, masterGain } = this;
+    const rack = new MoodRack(ctx, false);
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.knee.value = 10;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.1;
+    rack.output.connect(compressor);
+    if (this.loop) rack.setLoop(this.loop);
+    const panners = new Map<DrumVoice, StereoPannerNode>();
+    for (const [voice, pan] of Object.entries(AudioEngine.DRUM_PAN) as [DrumVoice, number][]) {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = pan;
+      panner.connect(rack.drums);
+      panners.set(voice, panner);
+    }
+    const send = (to: AudioNode) => {
+      const g = ctx.createGain();
+      g.gain.value = 0;
+      compressor.connect(g).connect(to);
+      return g;
+    };
+    own = { rack, panners, compressor, dry: send(masterGain), sends: { room: send(spaces.room), closet: send(spaces.closet), echo: send(spaces.echo), slap: send(spaces.slap) } };
+    this.channels.set(ring, own);
+    return own;
+  }
 
+  /** The parts of the moods that can't change from step to step: the size of the room, the echo's timing, the crushers' grit.
+   *  There is one room, as big as the ring with the most Dread needs. */
+  setRoom(surreal: SurrealParams, own: [ring: number, surreal: SurrealParams][] = []) {
+    if (!this.ctx || !this.reverbGain || !this.delayGain) return;
+    this.depth = Math.max(surreal.cosmicDread, ...own.map(([, s]) => s.cosmicDread));
+    const p = mapSurrealToSynth({ ...surreal, cosmicDread: this.depth });
     const now = this.ctx.currentTime;
-    const snap = this.lastParamSnapshot;
-
-    // Only call setTargetAtTime when values actually changed meaningfully
-    const newRG = Math.round(this.synthParams.reverbWet * 300);
-    if (this.reverbGain && newRG !== snap.reverbGain) {
-      snap.reverbGain = newRG;
-      this.reverbGain.gain.setTargetAtTime(this.synthParams.reverbWet, now, 0.1);
-      this.dryGain?.gain.setTargetAtTime(this.synthParams.dry, now, 0.1);
-      this.delayGain?.gain.setTargetAtTime(this.synthParams.delayWet, now, 0.1);
+    this.reverbGain.gain.value = 1;
+    this.delayGain.gain.value = 1;
+    this.delayNode?.delayTime.setTargetAtTime(p.delayTime, now, 0.1);
+    this.delayFeedback?.gain.setTargetAtTime(p.delayFeedback, now, 0.1);
+    this.shared?.rack.setGrit(surreal.institutionalDecay);
+    for (const [ring, s] of own) this.channel(ring)?.rack.setGrit(s.institutionalDecay);
+    if (Math.abs(p.reverbSize - this.lastReverbSize) > 0.08) {
+      this.lastReverbSize = p.reverbSize;
+      this.rebuildReverb(0.5 + p.reverbSize * 5.5, 1.6 + (1 - p.reverbSize) * 2.4, p.reverbSize * 0.85);
     }
+  }
 
-    const newDT = Math.round(this.synthParams.delayTime * 100);
-    if (this.delayNode && newDT !== snap.delayTime) {
-      snap.delayTime = newDT;
-      this.delayNode.delayTime.setTargetAtTime(this.synthParams.delayTime, now, 0.1);
-    }
+  /** Everything played from here on goes through this ring's channel and is shaped by these moods. */
+  useRing(ring: number, surreal: SurrealParams, wind = 0) {
+    this.synthParams = mapSurrealToSynth(surreal);
+    this.wind = wind;
+    const channel = this.channel(ring);
+    if (!channel) return;
+    this.rack = channel.rack;
+    this.drumPanners = channel.panners;
+  }
 
-    const newDF = Math.round(this.synthParams.delayFeedback * 100);
-    if (this.delayFeedback && newDF !== snap.delayFeedback) {
-      snap.delayFeedback = newDF;
-      this.delayFeedback.gain.setTargetAtTime(this.synthParams.delayFeedback, now, 0.1);
-    }
-
-    const newComp = Math.round(this.synthParams.compression * 100);
-    if (this.compressor && newComp !== snap.compression) {
-      snap.compression = newComp;
-      this.compressor.ratio.setTargetAtTime(1 + this.synthParams.compression * 8, now, 0.1);
-      this.compressor.threshold.setTargetAtTime(-12 - this.synthParams.compression * 16, now, 0.1);
-    }
-
-    // Reverb impulse: only regenerate on large changes (>15% shift)
-    // Generate async to avoid blocking the main thread
-    const quantizedReverb = Math.round(this.synthParams.reverbSize * 6) / 6;
-    if (!drifting && this.reverbNode && this.ctx && Math.abs(quantizedReverb - this.lastReverbSize) > 0.1) {
-      this.lastReverbSize = quantizedReverb;
-      const size = this.synthParams.reverbSize;
-      this.rebuildReverb(0.5 + size * 5.5, 1.6 + (1 - size) * 2.4, size * 0.85);
-    }
+  /** Set a channel's moods for one step, from an exact time. Call before scheduling what plays on it. */
+  placeMoods(surreal: SurrealParams, at: number, ring = SHARED) {
+    const channel = this.channel(ring);
+    if (!channel) return;
+    channel.rack.setMoods(surreal, at);
+    const p = mapSurrealToSynth(surreal);
+    const deep = this.depth > 0 ? Math.min(1, surreal.cosmicDread / this.depth) : 0;
+    const to = (param: AudioParam, value: number) => param.setTargetAtTime(value, at, 0.01);
+    to(channel.sends.room.gain, p.reverbWet * deep);
+    to(channel.sends.closet.gain, p.reverbWet * (1 - deep));
+    to(channel.sends.echo.gain, p.delayWet * deep);
+    to(channel.sends.slap.gain, p.delayWet * (1 - deep));
+    to(channel.dry.gain, p.dry);
+    to(channel.compressor.ratio, 1 + p.compression * 8);
+    to(channel.compressor.threshold, -12 - p.compression * 16);
   }
 
   setMasterVolume(vol: number) {
@@ -296,18 +339,6 @@ export class AudioEngine {
       // vol 0-1 maps to gain 0-1.0 (limiter catches anything above)
       this.masterGain.gain.setTargetAtTime(vol, this.ctx.currentTime, 0.05);
     }
-  }
-
-  getAnalyserData(): Uint8Array {
-    if (!this.analyser || !this.analyserFreqData) return new Uint8Array(0);
-    this.analyser.getByteFrequencyData(this.analyserFreqData);
-    return this.analyserFreqData;
-  }
-
-  getWaveformData(): Uint8Array {
-    if (!this.analyser || !this.analyserWaveData) return new Uint8Array(0);
-    this.analyser.getByteTimeDomainData(this.analyserWaveData);
-    return this.analyserWaveData;
   }
 
   // Play a synthesized drum hit at a precise scheduled time
@@ -367,7 +398,9 @@ export class AudioEngine {
 
   /** For export: the loop's length, so slow wobbles can be made to repeat with it. */
   setLoop(seconds: number) {
-    this.rack?.setLoop(seconds);
+    this.loop = seconds;
+    this.shared?.rack.setLoop(seconds);
+    for (const { rack } of this.channels.values()) rack.setLoop(seconds);
   }
 
   /** How far this drum hit is stretched from its usual pitch. Set by playDrum, read by the drum voices. */
@@ -870,20 +903,5 @@ export class AudioEngine {
 
   getState(): string {
     return this.ctx?.state ?? "uninitialized";
-  }
-
-  playTestTone() {
-    if (!this.ctx || !this.compressor) return;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = "square";
-    osc.frequency.value = 440;
-    gain.gain.setValueAtTime(0.5, this.ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 1.0);
-    osc.connect(gain);
-    gain.connect(this.compressor); // route through signal chain, not directly to destination
-    osc.start(this.ctx.currentTime);
-    osc.stop(this.ctx.currentTime + 1.1);
-    osc.onended = () => { osc.disconnect(); gain.disconnect(); };
   }
 }

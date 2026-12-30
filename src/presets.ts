@@ -1,25 +1,9 @@
-import type { PresetDefinition, PatternState, DrumTrack, MelodyTrack, DrumStep, MelodyStep, SynthMode } from "./types";
+import type { PresetDefinition, PatternState, DrumTrack, MelodyTrack, DrumStep, MelodyStep, MoodRing, SynthMode } from "./types";
 import { DRUM_VOICES } from "./types";
+import { MOOD_KEYS } from "./moods";
+import { PLAIN_VOICE } from "./voice";
 
-// Convert HSL to hex string
-function hslToHex(h: number, s: number, l: number): string {
-  const a = s * Math.min(l, 1 - l);
-  const f = (n: number) => {
-    const k = (n + h / 30) % 12;
-    const color = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
-    return Math.round(255 * color).toString(16).padStart(2, "0");
-  };
-  return `#${f(0)}${f(8)}${f(4)}`;
-}
-
-/** Derive a full color scheme from a hue (0-360) */
-export function hueToColorScheme(hue: number): { bg: string; accent: string; glow: string } {
-  return {
-    bg: hslToHex(hue, 0.3, 0.04),
-    accent: hslToHex(hue, 0.55, 0.45),
-    glow: hslToHex(hue, 0.65, 0.58),
-  };
-}
+export const BAR = 16; // steps in a bar, and in the longest ring
 
 export function emptyDrumStep(): DrumStep {
   return { active: false, velocity: 0.7, accent: false };
@@ -27,6 +11,11 @@ export function emptyDrumStep(): DrumStep {
 
 export function emptyMelodyStep(): MelodyStep {
   return { active: false, notes: [], velocity: 0.7, slide: false, tie: false };
+}
+
+/** A mood that acts everywhere, with no steps chosen yet. */
+export function emptyMoodRing(): MoodRing {
+  return { placed: false, steps: Array.from({ length: BAR }, () => ({ active: false, velocity: 1, glitch: 1 })) };
 }
 
 function emptyDrumTracks(): DrumTrack[] {
@@ -43,17 +32,17 @@ function emptyMelodyTrack(): MelodyTrack {
     steps: Array.from({ length: 16 }, () => emptyMelodyStep()),
     muted: false,
     volume: 0.7,
-    octave: 0,
   };
 }
 
-export function createDefaultPattern(): PatternState {
+const MIX = 0.8; // where the loudness slider for every ring starts
+
+/** What a preset leaves out: a quiet start, with nothing set apart from anything else. */
+function createDefaultPattern() {
   return {
     tempo: 120,
     swing: 0,
     stepsPerBar: 16,
-    bars: 1,
-    currentBar: 0,
     drumTracks: emptyDrumTracks(),
     melodyTrack: emptyMelodyTrack(),
     surreal: {
@@ -66,7 +55,12 @@ export function createDefaultPattern(): PatternState {
     masterVolume: 0.7,
     scale: "phrygian",
     rootNote: 48, // C3
-    synthMode: "subtractive",
+    print: -1,
+    synthMode: "subtractive" as SynthMode,
+    moodRings: MOOD_KEYS.map(emptyMoodRing),
+    own: Array.from({ length: DRUM_VOICES.length + 1 }, () => null),
+    mix: MIX,
+    voice: [...PLAIN_VOICE],
   };
 }
 
@@ -112,14 +106,10 @@ function setTie(track: MelodyTrack, stepIdx: number) {
 export const PRESETS: PresetDefinition[] = [
   {
     name: "Blank Canvas",
-    description: "Empty slate. Pure potential.",
-    colorScheme: { bg: "#0a0a0a", accent: "#444444", glow: "#666666" },
     defaultState: {},
   },
   {
     name: "Bosch Hellscape",
-    description: "Tortured harmonics writhe beneath industrial percussion.",
-    colorScheme: { bg: "#1a0505", accent: "#cc2200", glow: "#ff4400" },
     defaultState: {
       tempo: 95,
       swing: 0.12,
@@ -187,8 +177,6 @@ export const PRESETS: PresetDefinition[] = [
   },
   {
     name: "Corrupted Nostalgia",
-    description: "A warped memory. Lo-fi ghosts of better times.",
-    colorScheme: { bg: "#0a0a14", accent: "#6644aa", glow: "#8866cc" },
     defaultState: {
       tempo: 78,
       swing: 0.2,
@@ -234,8 +222,6 @@ export const PRESETS: PresetDefinition[] = [
   },
   {
     name: "Adult Swim Fever Dream",
-    description: "3am vibes. Surreal and wobbly.",
-    colorScheme: { bg: "#0a100a", accent: "#00cc66", glow: "#00ff88" },
     defaultState: {
       tempo: 105,
       swing: 0.35,
@@ -281,8 +267,6 @@ export const PRESETS: PresetDefinition[] = [
   },
   {
     name: "Cathedral of Flesh",
-    description: "Vast reverberant space. Organ drones. Something breathing.",
-    colorScheme: { bg: "#100808", accent: "#884444", glow: "#cc6666" },
     defaultState: {
       tempo: 56,
       scale: "hungarian_minor",
@@ -329,8 +313,6 @@ export const PRESETS: PresetDefinition[] = [
   },
   {
     name: "VHS Purgatory",
-    description: "Tape wobble. Tracking errors. Liminal supermarket music.",
-    colorScheme: { bg: "#0a0a10", accent: "#4466cc", glow: "#6688ee" },
     defaultState: {
       tempo: 98,
       swing: 0.18,
@@ -374,17 +356,18 @@ export const PRESETS: PresetDefinition[] = [
   },
 ];
 
+/** A fresh copy of a preset. Every ring is filled out to a whole bar by repeating it, so there is always a step to press. */
 export function applyPreset(presetName: string): PatternState {
-  const preset = PRESETS.find(p => p.name === presetName);
-  const base = createDefaultPattern();
-  if (!preset) return base;
-
+  const preset = PRESETS.find(p => p.name === presetName)?.defaultState ?? {};
+  const whole = { ...createDefaultPattern(), ...preset };
+  const fill = <S>(steps: S[]) => Array.from({ length: BAR }, (_, i) => structuredClone(steps[i % steps.length]!));
+  const drumTracks = whole.drumTracks.map(track => ({ ...track, steps: fill(track.steps) }));
+  const melodyTrack = { ...whole.melodyTrack, steps: fill(whole.melodyTrack.steps) };
   return {
-    ...base,
-    ...preset.defaultState,
-    surreal: { ...base.surreal, ...(preset.defaultState.surreal ?? {}) },
-    drumTracks: preset.defaultState.drumTracks ?? base.drumTracks,
-    melodyTrack: preset.defaultState.melodyTrack ?? base.melodyTrack,
-    synthMode: preset.defaultState.synthMode ?? base.synthMode,
+    ...whole,
+    surreal: { ...whole.surreal },
+    drumTracks,
+    melodyTrack,
+    levels: [...drumTracks, melodyTrack].map(ring => ({ v: ring.volume, a: MIX })),
   };
 }

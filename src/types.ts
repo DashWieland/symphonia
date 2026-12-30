@@ -35,38 +35,53 @@ export interface MelodyTrack {
   spare?: MelodyStep[];
   muted: boolean;
   volume: number; // 0-1
-  octave: number; // -2 to +2 offset
 }
 
 // Melody synthesis models
 export type SynthMode = "subtractive" | "fm" | "pluck";
 
-export const SYNTH_MODE_NAMES: Record<SynthMode, string> = {
-  subtractive: "Analog",
-  fm: "FM",
-  pluck: "Pluck",
-};
+/** One step of a mood that has been placed. `velocity` is how strong it is there. */
+export interface MoodStep {
+  active: boolean;
+  velocity: number; // 0-1
+  glitch: number;   // which glitch Corrupt plays here: see GLITCHES in moods.ts
+}
+
+/** Where in the loop a mood acts. Until it's placed it acts everywhere, exactly as its slider says. */
+export interface MoodRing {
+  placed: boolean;
+  steps: MoodStep[];
+  spare?: MoodStep[];
+}
+
+/** An amount one ring has to itself, though there's a slider for all of them:
+ *  what it was set to, and where the slider for all stood at the time. See `follow` in moods.ts. */
+export interface Own {
+  v: number;
+  a: number;
+}
 
 export interface PatternState {
   tempo: number; // BPM
   swing: number; // 0-1
-  stepsPerBar: number; // 16. Tracks may be shorter: see rings.ts
-  bars: number; // 1-8
-  currentBar: number;
+  stepsPerBar: number; // 16. Rings may be shorter: see rings.ts
   drumTracks: DrumTrack[];
   melodyTrack: MelodyTrack;
   surreal: SurrealParams;
+  moodRings: MoodRing[];             // where each mood acts, in the order of MOOD_KEYS
+  own: ((Own | null)[] | null)[];    // each ring's own moods, for the rings that have them. The melody is last
+  mix: number;                       // the loudness slider for every ring
+  levels: Own[];                     // each ring's own loudness against it
+  voice: number[];                   // the melody's voice, 0-1 each: see VOICE in voice.ts
   masterVolume: number;
   scale: string;   // e.g. "phrygian", "chromatic"
   rootNote: number; // MIDI note for root
   synthMode: SynthMode; // melody synthesis model
-  customHue?: number; // 0-360 hue for Blank Canvas color customization
+  print: number;   // which dots the picture is printed in (PRINTS in print.ts), or -1 for the preset's own
 }
 
 export interface PresetDefinition {
   name: string;
-  description: string;
-  colorScheme: { bg: string; accent: string; glow: string };
   defaultState: Partial<PatternState>;
 }
 
@@ -106,38 +121,4 @@ export const SCALE_NAMES: Record<string, string> = {
   pentatonic_minor: "Pentatonic Minor",
   whole_tone: "Whole Tone",
   hungarian_minor: "Hungarian Minor",
-};
-
-// Chord types for the chord generator
-export type ChordType = "triad" | "seventh" | "sus2" | "sus4" | "add9" | "power" | "cluster";
-
-export const CHORD_INTERVALS: Record<ChordType, number[]> = {
-  triad: [0, 4, 7],         // major triad (will be adjusted to scale)
-  seventh: [0, 4, 7, 11],   // major 7th
-  sus2: [0, 2, 7],          // suspended 2nd
-  sus4: [0, 5, 7],          // suspended 4th
-  add9: [0, 4, 7, 14],      // add 9
-  power: [0, 7, 12],        // power chord (root + 5th + octave)
-  cluster: [0, 1, 2, 3],    // chromatic cluster
-};
-
-export const CHORD_NAMES: Record<ChordType, string> = {
-  triad: "Triad",
-  seventh: "7th",
-  sus2: "Sus2",
-  sus4: "Sus4",
-  add9: "Add9",
-  power: "Power",
-  cluster: "Cluster",
-};
-
-// Arp patterns
-export type ArpMode = "up" | "down" | "updown" | "random" | "drunk";
-
-export const ARP_NAMES: Record<ArpMode, string> = {
-  up: "Rise",
-  down: "Fall",
-  updown: "Breathe",
-  random: "Chaos",
-  drunk: "Wander",
 };

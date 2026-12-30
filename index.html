@@ -1,12 +1,164 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Symphonia</title>
+    <meta name="description" content="A circular groovebox. Eight drums and a melody go round as rings, and five moods bend what they play." />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" />
+    <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <main>
+      <div id="left">
+        <div id="disc">
+          <canvas id="glass" aria-hidden="true"></canvas>
+          <canvas
+            id="fig"
+            role="img"
+            aria-label="All nine rings, with the chosen one opened into its steps. The pads and controls change it."
+          ></canvas
+          ><svg id="lines" viewBox="-500 -500 1000 1000" aria-hidden="true">
+            <path id="lead" />
+            <path id="leadEnd" /></svg
+          ><b id="call" aria-hidden="true"></b><b class="tag" id="noteTag" aria-hidden="true"></b><b class="tag" id="moodTag" aria-hidden="true"></b
+          ><button id="play" aria-label="Play"></button>
+        </div>
+        <div id="deck">
+          <div id="scenes" role="group" aria-label="Scenes. Hold one to copy this scene there."></div>
+          <div id="tools">
+            <button id="rec" aria-pressed="false">Record</button><button id="undo">Undo</button
+            ><button id="dice" aria-expanded="false" aria-controls="rolls">Randomize</button
+            ><span id="rolls" hidden
+              ><button data-roll="drums">Drums</button><button data-roll="melody">Melody</button><button data-roll="effects">Effects</button
+              ><button data-roll="all">All</button></span
+            >
+          </div>
+        </div>
+      </div>
+      <aside>
+        <h1>Symphonia</h1>
+        <p id="say" role="status"></p>
+        <div id="rings"></div>
+        <section id="ring" aria-labelledby="what">
+          <div id="which">
+            <h2 id="what">Kick</h2>
+            <button data-roll="this" id="rollThis">Randomize</button><button id="spread">Spread</button><button id="clear">Clear</button>
+          </div>
+          <div class="set" role="group" aria-label="The whole ring">
+            <div>
+              <span id="nSize">Length</span><button data-do="smaller" aria-label="One step shorter">−</button
+              ><button data-do="bigger" aria-label="One step longer">+</button>
+            </div>
+            <div>
+              <span>Turn</span><button data-do="left" aria-label="Turn earlier">←</button><button data-do="right" aria-label="Turn later">→</button>
+            </div>
+            <div>
+              <span id="nHits">Hits</span><button data-do="fewer" aria-label="Remove a hit">↓</button
+              ><button data-do="more" aria-label="Add a hit">↑</button>
+            </div>
+            <div>
+              <span id="nLevel">Loud</span><button data-do="quieter" aria-label="Whole ring quieter, or lower">−</button
+              ><button data-do="louder" aria-label="Whole ring louder, or higher">+</button>
+            </div>
+          </div>
+          <div class="set step" id="step" hidden role="group" aria-label="The picked step">
+            <div>
+              <span id="nStep"></span><button data-do="prev" aria-label="Pick the step before">←</button
+              ><button data-do="next" aria-label="Pick the next step">→</button>
+            </div>
+            <div>
+              <span id="nOne">Loud</span><button data-do="down" data-one="level" aria-label="This step quieter, or lower">−</button
+              ><button data-do="up" data-one="level" aria-label="This step louder, or higher">+</button>
+            </div>
+            <div id="dChord">
+              <span id="nChord"></span><button data-do="thinner" data-one="chord" aria-label="Take the top note off the chord">−</button
+              ><button data-do="thicker" data-one="chord" aria-label="Add a note to the chord">+</button>
+            </div>
+            <div id="dHold">
+              <span id="nHold">Hold</span><button data-do="shorter" data-one="hold" aria-label="Hold this note shorter">−</button
+              ><button data-do="longer" data-one="hold" aria-label="Hold this note longer">+</button>
+            </div>
+          </div>
+        </section>
+        <section id="sound">
+          <button class="folder" id="tFx" aria-controls="pFx" aria-expanded="false"><b>Moods</b><span id="sFx"></span></button>
+          <div id="pFx">
+            <div class="pick" role="group" aria-label="What the sliders move">
+              <button id="sAll">All rings</button><button id="sOne">Kick</button><button id="match">Match all</button>
+            </div>
+            <div id="moods"></div>
+            <div id="moodbox" class="two" hidden>
+              <button id="all" data-do="all">Everywhere</button><button id="flip" data-do="flip">Invert</button>
+            </div>
+          </div>
+          <button class="folder" id="tArp" aria-controls="pArp" aria-expanded="false" hidden><b>Play</b><span id="sArp"></span></button>
+          <div id="pArp" hidden>
+            <div id="play8">
+              <div id="keys"></div>
+              <div id="oct"><button data-do="oct1" aria-label="Octave up">+8</button><button data-do="oct0" aria-label="Octave down">−8</button></div>
+            </div>
+            <div class="head">
+              <span>Arp</span>
+              <div id="orders" role="group" aria-label="Order of the arp"></div>
+              <button id="latch">Latch</button>
+            </div>
+            <div id="arp">
+              <label>Speed<select id="rate"></select></label
+              ><label
+                >Octaves<select id="octaves">
+                  <option>1</option>
+                  <option>2</option>
+                  <option>3</option>
+                </select></label
+              ><label
+                >Chord<select id="chord">
+                  <option>1</option>
+                  <option>2</option>
+                  <option>3</option>
+                  <option>4</option>
+                </select></label
+              ><label>Length<input id="length" type="range" min="10" max="180" /></label>
+            </div>
+          </div>
+          <button class="folder" id="tMel" aria-controls="pMel" aria-expanded="false" hidden><b>Voice</b><span id="sMel"></span></button>
+          <div id="pMel" hidden>
+            <div id="voice"><div id="modes" role="group" aria-label="Kind of voice"></div></div>
+          </div>
+          <button class="folder" id="tSet" aria-controls="pSet" aria-expanded="false"><b>Loop</b><span id="sSet"></span></button>
+          <div id="pSet" hidden>
+            <div class="lines">
+              <div>
+                <span class="name">Tempo</span><input id="tempo" type="range" min="40" max="200" aria-label="Tempo" /><output id="otempo"></output>
+              </div>
+              <div>
+                <span class="name">Swing</span><input id="swing" type="range" min="0" max="100" aria-label="Swing" /><output id="oswing"></output>
+              </div>
+            </div>
+            <div id="key">
+              <label>Key<select id="root"></select></label><label>Scale<select id="scale"></select></label
+              ><label>Start scene from<select id="preset"></select></label>
+            </div>
+            <div id="printed">
+              <span id="nPrint">Printed in</span>
+              <div id="prints" role="group" aria-labelledby="nPrint"></div>
+            </div>
+            <form id="saver">
+              <label for="name">Name this loop</label><input id="name" type="text" maxlength="40" autocomplete="off" spellcheck="false" /><button
+                id="save"
+              >
+                Save</button
+              ><button id="new" type="button">New</button>
+            </form>
+            <div id="loops"></div>
+            <div id="take"><button id="link">Copy link</button><button id="wav">WAV</button><button id="midi">MIDI</button></div>
+            <p id="kept"></p>
+            <p id="by">Built by <a href="https://www.apophenia.blog/" target="_blank" rel="noopener">Dash Wieland</a></p>
+          </div>
+        </section>
+      </aside>
+    </main>
+    <script type="module" src="/src/screen.ts"></script>
   </body>
 </html>

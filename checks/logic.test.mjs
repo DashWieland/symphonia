@@ -2,14 +2,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PRESETS, applyPreset } from "../src/presets";
-import { exportSteps, loopSteps, scheduleStep, stepSeconds, swingFraction, windAt } from "../src/schedule";
-import { changeRing, countSounds, doubleRing, evenPlaces, resizeRing, spreadRing, tiedTo, turnRing } from "../src/rings";
-import { decodePatternFromHash, encodePatternToHash } from "../src/url-sharing";
-import { directorValue, moveDirector } from "../src/director";
-import { transposeInScale } from "../src/helpers";
+import { exportSteps, loopSteps, scheduleStep, stepSeconds, swingFraction } from "../src/schedule";
+import { countSounds, evenPlaces, resizeRing, spreadRing, turnRing } from "../src/rings";
+import { MOOD_KEYS, follow, moodsOn, windAt } from "../src/moods";
+import { diceFor } from "../src/helpers";
+import { player } from "../src/player";
+import { decodeLink, encodeLink } from "../src/url-sharing";
+import { grow, packSet, shrink, unpackSet } from "../src/pattern-text";
+import { deleteLoop, keepWork, listLoops, loadWork, saveLoop } from "../src/store";
+import { rollDrum, rollEffects, rollMelody } from "../src/dice";
 import { cutLoop, exportMidi } from "../src/export-utils";
-import { SCALES } from "../src/types";
-import { loadSession, saveSession } from "../src/session";
+import oldLinks from "./old-links.json";
 
 const near = (a, b, tolerance = 1e-9) => assert.ok(Math.abs(a - b) <= tolerance, `${a} is not ${b}`);
 const moods = (v) => ({ grotesqueness: v, institutionalDecay: v, digitalCorruption: v, visceralTension: v, cosmicDread: v });
@@ -69,37 +72,6 @@ test("Tension winds up the same way every bar, starts earlier the higher it is, 
   for (const n of [0, 0.1, 0.5, 1]) { assert.equal(windAt(0, n), 0); near(windAt(1, n), n ? 1 : 0); }
 });
 
-test("moving one Director slider leaves the other moods alone", () => {
-  const base = moods(0.2);
-  const shaped = { ...moods(0.2), cosmicDread: 0.9 };
-  const moved = moveDirector("mood", 1, shaped, base);
-  assert.equal(moved.cosmicDread, 0.9);
-  assert.notEqual(moved.grotesqueness, 0.2);
-});
-
-test("a Director slider shows the value it was set to, and 0 means the preset", () => {
-  for (const { name } of PRESETS) {
-    const base = applyPreset(name).surreal;
-    for (const axis of ["mood", "fidelity", "space", "stability", "intensity"]) {
-      near(directorValue(axis, base, base), 0);
-      for (const v of [-1, -0.4, 0, 0.6, 1]) {
-        const moved = moveDirector(axis, v, base, base);
-        const shown = directorValue(axis, moved, base);
-        if (JSON.stringify(moved) !== JSON.stringify(base)) near(shown, v, 1e-6);
-      }
-    }
-  }
-});
-
-test("dragging a chord keeps its shape and dragging back restores it", () => {
-  const scale = SCALES.minor;
-  const chord = [60, 63, 67];
-  const up = transposeInScale(chord, 62, 60, scale);
-  assert.deepEqual(up, [62, 65, 68]);
-  assert.deepEqual(transposeInScale(up, 60, 60, scale), chord);
-  assert.deepEqual(transposeInScale([48, 49], 60, 60, scale), [60, 61]);
-});
-
 test("a cut loop runs from its end into its start, even if the sound doesn't repeat", () => {
   const wave = Float32Array.from({ length: 5000 }, (_, i) => Math.sin(i * 0.05));
   const loop = cutLoop(wave, 1000, 3300);
@@ -157,6 +129,7 @@ test("rings of different lengths drift apart and meet again, the same in playbac
   const p = withRings("x...............", "x..........."); // 16 against 12
   p.drumTracks[2] = { ...ringOf("x....x."), muted: true }; // muted: doesn't make the loop longer
   p.melodyTrack = resizeRing(p.melodyTrack, 5); // silent: nor does this
+  p.moodRings[4] = resizeRing(p.moodRings[4], 7); // not placed: nor does this
   assert.equal(loopSteps(p), 48);
   const heard = [];
   let count = 0;
@@ -198,7 +171,6 @@ test("turning a ring all the way round brings it back, and shortening keeps what
   assert.equal(shape(resizeRing(ring, 10)), "x..x..x...");
   assert.equal(resizeRing(ring, 0).steps.length, 2);
   assert.equal(resizeRing(ring, 99).steps.length, 16);
-  assert.equal(shape(doubleRing(ring)), "x..x..x.x..x..x.");
 });
 
 test("spreading is as even as it can be, keeps the hits, and leaves an even ring alone", () => {
@@ -227,30 +199,173 @@ test("spreading and turning a melody keep its tune, and held notes stay held", (
   assert.equal(tune(spreadRing(ring, 48, 4)), "60 - 67 . 60 - 67 .");
   const turned = turnRing(ring, -1); // the held note now starts at the end and carries over
   assert.equal(tune(turned), "- - 67 . . . . 60");
-  assert.deepEqual(tiedTo(turned.steps, 1)?.notes, [60]);
   assert.equal(tune(spreadRing({ ...ring, steps: ring.steps.map(() => ({ ...note(0), active: false })) }, 48, 1)), "48 . . . . . . .");
 });
 
-test("a link carries every ring's own length, and links made before that still open", () => {
-  let p = applyPreset("Bosch Hellscape");
-  p = changeRing(p, 1, r => resizeRing(r, 7));
-  p = changeRing(p, "melody", r => turnRing(resizeRing(r, 11), 2));
-  const opened = decodePatternFromHash(encodePatternToHash(p)).pattern;
-  assert.deepEqual(opened.drumTracks.map(t => shape(t)), p.drumTracks.map(t => shape(t)));
-  assert.deepEqual(opened.melodyTrack.steps.map(s => [s.active, s.tie, ...s.notes]), p.melodyTrack.steps.map(s => [s.active, s.tie, ...s.notes]));
-  assert.equal(changeRing(p, 1, r => r), p);
+const blankSet = (pattern) => ({ scenes: [{ pattern, preset: "Blank Canvas" }, null, null, null], cur: 0, name: "" });
+/** Everything that can be heard on one ring, to the precision that is kept. */
+const heardOf = (p) => [...p.drumTracks, p.melodyTrack].map(t => [t.muted, t.volume.toFixed(2), ...t.steps.map(s => s.active ? [Math.round(s.velocity * 15), !!s.accent, !!s.slide, !!s.tie, ...(s.notes ?? [])].join() : ".")].join(" "));
+
+/** A pattern with something unusual everywhere. */
+function busyPattern() {
+  const p = applyPreset("Bosch Hellscape");
+  p.drumTracks[1] = { ...resizeRing(p.drumTracks[1], 7), muted: true };
+  p.melodyTrack = resizeRing(p.melodyTrack, 11);
+  p.moodRings[2] = { ...resizeRing(p.moodRings[2], 5), placed: true };
+  Object.assign(p.moodRings[2].steps[3], { active: true, velocity: 0.6, glitch: 4 });
+  p.own[4] = [null, { v: 0.5, a: 0.2 }, null, null, { v: 0, a: 0.35 }];
+  p.levels[4] = { v: 0.33, a: 0.8 };
+  return { ...p, voice: [0.2, 0.4, 0.6, 0.8, 1], synthMode: "fm", tempo: 210, swing: 0.4, scale: "dorian", rootNote: 41 };
+}
+
+test("a pattern written small comes back whole, with the steps a shorter ring put aside", () => {
+  const p = busyPattern(), back = grow(JSON.parse(JSON.stringify(shrink(p))));
+  assert.deepEqual(shrink(back), shrink(p));
+  assert.deepEqual(heardOf(back), heardOf(p));
+  assert.deepEqual(heardOf({ ...back, drumTracks: back.drumTracks.map(t => resizeRing(t, 16)) }).slice(0, 8), heardOf({ ...p, drumTracks: p.drumTracks.map(t => resizeRing(t, 16)) }).slice(0, 8));
+  const { t, ...before } = shrink(p); // saved before textures could be chosen
+  assert.equal(t, -1);
+  assert.equal(grow(before).print, -1);
+  assert.equal(grow(shrink({ ...p, print: 4 })).print, 4);
+  for (const { name } of PRESETS) assert.deepEqual(shrink(grow(shrink(applyPreset(name)))), shrink(applyPreset(name)), name);
 });
 
-test("a saved session comes back, and a damaged one is ignored", () => {
-  const store = {};
-  globalThis.localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
-  const current = { pattern: applyPreset("Bosch Hellscape"), activePreset: "Bosch Hellscape", canvasName: null, currentPatternId: null, scratchpad: null };
-  assert.equal(loadSession(), null);
-  saveSession({ current, undo: Array(40).fill(current) });
-  assert.deepEqual(loadSession().current, current);
-  assert.equal(loadSession().undo.length, 15);
-  for (const bad of ["{", "{}", '{"current":{"pattern":{}}}', "null"]) {
-    store.symphonia_session = bad;
-    assert.equal(loadSession(), null);
+test("a link carries all four scenes, and nonsense is turned away", async () => {
+  const set = { scenes: [{ pattern: busyPattern(), preset: "Bosch Hellscape" }, null, { pattern: applyPreset("VHS Purgatory"), preset: "VHS Purgatory" }, null], cur: 2, name: "Tëst" };
+  const link = await encodeLink(set);
+  assert.match(link, /^s=[\w-]+$/);
+  assert.ok(link.length < 2000, `${link.length} characters`);
+  assert.equal(packSet(await decodeLink(`#${link}`)), packSet(set));
+  for (const bad of ["", "#", "#s=", "#s=abc", "#p=abc", "#other", `#${link.slice(0, 50)}`]) assert.equal(await decodeLink(bad), null);
+});
+
+test("links made by the old Symphonia open with every hit, note, length and setting they had", async () => {
+  for (const { hash, pattern } of oldLinks) {
+    const { scenes: [{ pattern: opened, preset }] } = await decodeLink(`#p=${encodeURIComponent(hash)}`);
+    assert.equal(preset, pattern.preset);
+    assert.deepEqual(heardOf(opened), pattern.heard);
+    assert.deepEqual([opened.tempo, opened.swing, opened.scale, opened.rootNote, opened.synthMode, ...MOOD_KEYS.map(k => opened.surreal[k])], pattern.settings);
+  }
+});
+
+const fakeStorage = (kept = {}) => { globalThis.localStorage = { getItem: k => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; } }; return kept; };
+
+test("work is kept, loops can be named, saved over and deleted, and damage is ignored", () => {
+  const kept = fakeStorage();
+  assert.equal(loadWork(), null);
+  assert.deepEqual(listLoops(), []);
+  const now = packSet(blankSet(busyPattern()));
+  assert.ok(keepWork({ now, view: { ring: 3 }, past: [[1], null, null, null] }));
+  assert.deepEqual(loadWork(), { now, view: { ring: 3 }, past: [[1], null, null, null] });
+  assert.deepEqual(saveLoop("One", now), { saved: true, over: false });
+  assert.deepEqual(saveLoop("Two", now), { saved: true, over: false });
+  assert.deepEqual(saveLoop("One", "{}"), { saved: true, over: true });
+  assert.deepEqual(listLoops().map(l => l.name).sort(), ["One", "Two"]);
+  deleteLoop(listLoops().find(l => l.name === "One").id);
+  assert.deepEqual(listLoops().map(l => l.name), ["Two"]);
+  for (const bad of ["{", "{}", "null", "[]"]) { kept.symphonia_now = bad; assert.equal(loadWork(), null); }
+  for (const bad of ["{}", '{"scenes":[]}', '{"scenes":[{}]}', "x"]) assert.throws(() => unpackSet(bad));
+});
+
+test("work from the old Symphonia comes over once, and the originals stay where they were", () => {
+  const { pattern, data } = oldLinks[0];
+  const saved = JSON.stringify([{ id: 5, name: "Old one", preset: "Bosch Hellscape", data: JSON.stringify(data), updatedAt: "2026-03-01T10:00:00.000Z" }, { id: 6, name: "Broken", preset: "", data: "{", updatedAt: "" }]);
+  const session = JSON.stringify({ current: { pattern: data, activePreset: "Bosch Hellscape", canvasName: null, currentPatternId: null, scratchpad: oldLinks[1].data }, undo: [] });
+  const kept = fakeStorage({ symphonia_patterns: saved, symphonia_session: session });
+  const [loop, ...rest] = listLoops();
+  assert.equal(rest.length, 0);
+  assert.equal(loop.name, "Old one");
+  assert.deepEqual(heardOf(unpackSet(loop.data).scenes[0].pattern), pattern.heard);
+  const { scenes } = unpackSet(loadWork().now);
+  assert.deepEqual(heardOf(scenes[0].pattern), pattern.heard);
+  assert.deepEqual(heardOf(scenes[1].pattern), oldLinks[1].pattern.heard);
+  deleteLoop(loop.id);
+  assert.deepEqual(listLoops(), []); // a deleted one doesn't come back
+  assert.equal(kept.symphonia_patterns, saved);
+  assert.equal(kept.symphonia_session, session);
+});
+
+test("a placed mood acts only on its steps, and a ring's own amount follows the slider for all", () => {
+  const p = { ...applyPreset("Blank Canvas"), surreal: { ...moods(0), cosmicDread: 0.8 } };
+  p.moodRings[4].placed = true;
+  Object.assign(p.moodRings[4].steps[6], { active: true, velocity: 0.5 });
+  assert.equal(moodsOn(p, 6).surreal.cosmicDread, 0.4);
+  assert.equal(moodsOn(p, 7).surreal.cosmicDread, 0);
+  p.own[2] = [null, null, null, null, { v: 0.2, a: 0.8 }];
+  assert.equal(moodsOn(p, 6, 2).surreal.cosmicDread, 0.1);
+  const own = { v: 0.3, a: 0.6 };
+  for (const [all, expected] of [[0.6, 0.3], [0.3, 0.15], [0, 0], [1, 1]]) near(follow(own, all), expected);
+  assert.equal(follow({ v: 0, a: 0.5 }, 1), 0);
+});
+
+test("a glitch placed on a step always happens there, and the loop is as long as the moods' rings need", () => {
+  const p = withRings("x...............");
+  p.surreal = { ...moods(0), digitalCorruption: 1 };
+  p.moodRings[2] = resizeRing(p.moodRings[2], 12);
+  p.moodRings[2].placed = true;
+  Object.assign(p.moodRings[2].steps[0], { active: true, velocity: 1, glitch: 1 });
+  assert.equal(loopSteps(p), 48);
+  const hits = [];
+  let count = 0;
+  const engine = { random: Math.random, playStep() {}, playNotes() {}, playDrum: () => hits.push(count) };
+  for (; count < 48; count++) scheduleStep(engine, p, count, count);
+  assert.equal(hits.filter(n => n === 0).length, 3);
+  assert.equal(hits.filter(n => n === 16).length, 1);
+});
+
+test("the same dice every time: a bar repeats exactly, and changing one ring leaves the rest alone", () => {
+  const play = (p, only) => {
+    const calls = [];
+    const fake = { random: Math.random, playStep() {}, placeMoods() {}, useRing() {}, playNotes() {}, playDrum(voice, ...rest) { calls.push([voice, ...rest, this.random()].join()); } };
+    const step = player(fake, { only });
+    for (let i = 0; i < 32; i++) step(p, i, (i % 16) / 8 + 1);
+    return calls;
+  };
+  const p = { ...applyPreset("Bosch Hellscape"), surreal: moods(0.7) };
+  const calls = play(p);
+  assert.ok(calls.length > 40);
+  assert.deepEqual(calls.slice(0, calls.length / 2), calls.slice(calls.length / 2));
+  // Corrupt can play the wrong drum, so without it each voice belongs to one ring
+  const plain = { ...p, surreal: { ...moods(0.7), digitalCorruption: 0 } };
+  const changed = { ...plain, drumTracks: plain.drumTracks.map((t, i) => i === 0 ? turnRing(t, 3) : t) };
+  const rest = list => list.filter(c => !c.startsWith("kick"));
+  assert.deepEqual(rest(play(changed)), rest(play(plain)));
+  assert.deepEqual(play(plain, 1), play(plain).filter(c => c.startsWith("snare")));
+});
+
+test("the dice are fair: steps and rings don't roll alike, and a mood does about as much in one bar as it does on average", () => {
+  const first = (roll, ring) => diceFor(929, 1, roll, ring)();
+  const rolls = [];
+  for (let roll = 0; roll < 16; roll++) for (let ring = 0; ring < 9; ring++) rolls.push(first(roll, ring));
+  for (const share of [0.25, 0.5, 0.75]) near(rolls.filter(v => v < share).length / rolls.length, share, 0.12);
+  const apart = (a, b) => { let sum = 0; for (let i = 0; i < 4000; i++) sum += Math.abs(first(...a(i)) - first(...b(i))); return sum / 4000; };
+  near(apart(i => [i, 0], i => [i + 1, 0]), 1 / 3, 0.02); // two rolls that have nothing to do with each other are a third apart
+  near(apart(i => [i, 0], i => [i, 1]), 1 / 3, 0.02);
+
+  const sounds = (p, bars, reroll) => {
+    let n = 0;
+    const fake = { random: Math.random, playStep() {}, placeMoods() {}, useRing() {}, playNotes() {}, playDrum() { n++; } };
+    const step = player(fake, { reroll, heard: () => n++ });
+    for (let i = 0; i < bars * 16; i++) step(p, i, 1 + i / 8);
+    return n / bars;
+  };
+  for (const { name } of PRESETS.filter(p => p.name !== "Blank Canvas")) {
+    for (const mood of ["grotesqueness", "digitalCorruption"]) for (const v of [0.3, 0.6, 1]) {
+      const p = { ...applyPreset(name), surreal: { ...moods(0), [mood]: v } };
+      const usual = sounds(p, 200, 0);
+      near(sounds(p, 1) / usual, 1, 0.25);
+    }
+  }
+});
+
+test("randomizing always leaves a pattern that can be played and kept", () => {
+  for (let roll = 0; roll < 200; roll++) {
+    const p = busyPattern(), feel = { busy: roll / 200, odd: 0.4 };
+    p.drumTracks.forEach((t, k) => rollDrum(t, k, feel, k === 0));
+    rollMelody(p, 48);
+    rollEffects(p, () => 1);
+    assert.ok(countSounds(p.drumTracks[0]) > 0);
+    assert.ok(p.melodyTrack.steps.every(s => !s.active || s.notes.every(n => n > 24 && n < 100)));
+    assert.deepEqual(shrink(grow(shrink(p))), shrink(p));
   }
 });

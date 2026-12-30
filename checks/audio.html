@@ -7,7 +7,7 @@
 import { AudioEngine } from "/src/audio-engine.ts";
 import { PRESETS, applyPreset } from "/src/presets.ts";
 import { renderLoop } from "/src/export-utils.ts";
-import { changeRing, resizeRing } from "/src/rings.ts";
+import { resizeRing } from "/src/rings.ts";
 import { exportSteps, stepSeconds } from "/src/schedule.ts";
 import { midiToFreq } from "/src/helpers.ts";
 
@@ -22,7 +22,9 @@ async function note({ surreal, freqs = [220], duration = 0.1125, mode = "subtrac
   const ctx = new OfflineAudioContext(2, Math.ceil((AT + duration + 1) * RATE), RATE);
   const engine = new AudioEngine();
   await engine.init(ctx);
-  engine.updateSurrealParams(surreal);
+  engine.setRoom(surreal, []);
+  engine.placeMoods(surreal, 0, -1);
+  engine.useRing(-1, surreal, 0);
   engine.reverbGain.disconnect(); engine.delayGain.disconnect();
   engine.random = () => 1; // no glitches
   engine.playNotes(freqs, duration, 0.7, glideTo, AT, mode);
@@ -79,8 +81,9 @@ for (const { name } of PRESETS.filter(p => p.name !== "Blank Canvas")) for (cons
 }
 
 for (const mood of [0.2, 1]) { // Rings of 8, 12 and 7 steps: 21 bars before they meet
-  let p = { ...applyPreset("Corrupted Nostalgia"), tempo: 160, surreal: moods(mood) };
-  p = changeRing(changeRing(p, 0, r => resizeRing(r, 12)), 2, r => resizeRing(r, 7));
+  const p = { ...applyPreset("Corrupted Nostalgia"), tempo: 160, surreal: moods(mood) };
+  p.drumTracks[0] = resizeRing(p.drumTracks[0], 12);
+  p.drumTracks[2] = resizeRing(p.drumTracks[2], 7);
   const started = performance.now();
   const { samples } = await renderLoop(p, 2);
   const seconds = (performance.now() - started) / 1000, frames = samples.length / 4;
@@ -92,10 +95,22 @@ for (const mood of [0.2, 1]) { // Rings of 8, 12 and 7 steps: 21 bars before the
     `${(frames / RATE).toFixed(1)}s, loudness differs by at most ${difference.toFixed(1)}dB between loops (${differences.at(-1).toFixed(1)}dB in its worst 10ms), two loops rendered in ${seconds.toFixed(0)}s`);
 }
 
+{ // Moods on chosen steps, a ring with moods of its own, and a shaped voice
+  const p = { ...applyPreset("VHS Purgatory"), voice: [0.8, 0.6, 0.7, 0.3, 0.8], surreal: moods(0.7) };
+  p.moodRings.forEach((ring, i) => { ring.placed = true; for (const at of [i, i + 5, i + 9]) Object.assign(ring.steps[at], { active: true, velocity: 1, glitch: i }); });
+  p.own[0] = [null, { v: 1, a: 0.7 }, null, null, null];
+  p.own[8] = [{ v: 0, a: 0.7 }, null, null, null, { v: 1, a: 0.7 }];
+  const { samples } = await renderLoop(p, 2);
+  const frames = samples.length / 4, slices = Math.floor(frames / 441), top = samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  const level = (loop, slice) => { let sum = 0; for (let i = 0; i < 882; i++) sum += samples[(loop * frames + slice * 441) * 2 + i] ** 2; return db(Math.sqrt(sum / 882)); };
+  let difference = 0;
+  for (let i = 0; i < slices; i++) if (level(0, i) > -45) difference = Math.max(difference, Math.abs(level(0, i) - level(1, i)));
+  check("Placed moods, a ring's own moods and a shaped voice: the export repeats itself", difference < 0.5 && top > 0.05 && top <= 1, `loudness differs by at most ${difference.toFixed(1)}dB between loops, peak ${db(top).toFixed(1)}dB`);
+}
+
 { // One dry rim click on beat one shows where the file really starts
   const p = applyPreset("Blank Canvas");
   p.surreal = moods(0); p.drumTracks[5].steps[0] = { active: true, velocity: 1, accent: true };
-  p.drumTracks[5].steps.push(...Array.from({ length: 16 - p.drumTracks[5].steps.length }, () => ({ active: false, velocity: 0.7, accent: false })));
   const { samples } = await renderLoop(p);
   let top = 0; for (let i = 0; i < 2000; i++) top = Math.max(top, Math.abs(samples[i * 2]));
   let onset = 0; while (Math.abs(samples[onset * 2]) < top * 0.3) onset++;

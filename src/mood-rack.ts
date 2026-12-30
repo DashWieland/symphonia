@@ -35,7 +35,7 @@ function shaper(ctx: BaseAudioContext, shape: (x: number) => number): WaveShaper
 
 export class MoodRack {
   readonly drums: GainNode;
-  readonly melody: GainNode;
+  melody: AudioNode; // voice.ts puts its own tone controls in front of it while a note is played
   readonly output: GainNode;
 
   private readonly drumFold: { pre: GainNode; post: GainNode };
@@ -46,6 +46,8 @@ export class MoodRack {
   private readonly ringDry: GainNode;
   private readonly ringWet: GainNode;
   private readonly crusher: WaveShaperNode;
+  private readonly crushWet: GainNode; // how much of the sound goes through the crusher, and how much round it
+  private readonly crushDry: GainNode;
   private readonly chewed: GainNode; // dips where the tape is damaged
   private readonly wow: GainNode;
   private readonly flutter: GainNode;
@@ -56,13 +58,13 @@ export class MoodRack {
   private readonly bed: GainNode; // opens while steps play, so nothing drones on after stop
   private readonly droneOscs: OscillatorNode[];
   private readonly cycles: { osc: OscillatorNode; hz: number }[] = [];
-  private readonly crushCurves = new Map<number, Float32Array<ArrayBuffer>>();
+  private static readonly crushCurves = new Map<number, Float32Array<ArrayBuffer>>();
   private bits = 16;
   private floor = 20; // Hz the squeeze starts from: a worn tape has no bottom
   private tension = 0;
   private loop = 0;
 
-  constructor(private readonly ctx: BaseAudioContext) {
+  constructor(private readonly ctx: BaseAudioContext, drone = true) {
     const gain = (value: number) => { const g = ctx.createGain(); g.gain.value = value; return g; };
     const filter = (type: BiquadFilterType, hz: number, q = 0.7) => {
       const f = ctx.createBiquadFilter();
@@ -87,7 +89,7 @@ export class MoodRack {
 
     this.output = gain(1);
     this.bed = gain(0);
-    this.bed.connect(this.output);
+    if (drone) this.bed.connect(this.output); // one drone is enough, however many racks there are
 
     // Grotesque: a wave folder. Quiet sounds stay round, loud ones turn inside out
     this.drumFold = folder();
@@ -121,9 +123,17 @@ export class MoodRack {
     this.flutter = gain(0);
     cycling("sine", 0.9).connect(this.wow).connect(tape.delayTime);
     cycling("triangle", 6.7).connect(this.flutter).connect(tape.delayTime);
-    this.tone = filter("lowpass", 20000);
+    this.tone = filter("lowpass", Math.min(20000, ctx.sampleRate / 2));
     this.squeeze = filter("highpass", 20);
-    this.crusher.connect(tape).connect(this.chewed).connect(this.tone).connect(this.squeeze).connect(this.output);
+    this.crushWet = gain(1);
+    this.crushDry = gain(0);
+    const round = ctx.createWaveShaper();
+    round.curve = this.crushCurve(16);
+    this.ringDry.connect(round);
+    this.ringWet.connect(round);
+    round.connect(this.crushDry).connect(tape);
+    this.crusher.connect(this.crushWet).connect(tape);
+    tape.connect(this.chewed).connect(this.tone).connect(this.squeeze).connect(this.output);
 
     // Dread: a drone under the floor, on the root and its fifth
     this.drone = gain(0);
@@ -133,10 +143,19 @@ export class MoodRack {
     this.droneTone.connect(this.drone).connect(this.bed);
   }
 
-  /** Set every effect from the moods. Safe to call many times a second. */
-  setMoods(surreal: SurrealParams) {
-    const now = this.ctx.currentTime;
-    const to = (param: AudioParam, value: number, smooth = 0.06) => param.setTargetAtTime(value, now, smooth);
+  /** How rough the crusher is, from the Decay slider. */
+  setGrit(d: number) {
+    const bits = Math.round(16 - d ** 0.6 * 10); // reaches audible grit early, and stops short of buzzing
+    if (bits === this.bits) return;
+    this.bits = bits;
+    this.crusher.curve = this.crushCurve(bits);
+  }
+
+  /** Set every effect from the moods, now or at an exact time. Safe to call many times a second. */
+  setMoods(surreal: SurrealParams, at?: number) {
+    const now = at ?? this.ctx.currentTime;
+    const quick = at === undefined ? 1 : 0.15; // placed on a step, a mood has to arrive with it
+    const to = (param: AudioParam, value: number, smooth = 0.06) => param.setTargetAtTime(value, now, smooth * quick);
     const { grotesqueness: g, institutionalDecay: d, digitalCorruption: c, visceralTension: n, cosmicDread: z } = surreal;
 
     // Small signals pass the folder at the same level however hard it is driven
@@ -152,14 +171,14 @@ export class MoodRack {
     to(this.ringWet.gain, c * 0.5);
     to(this.ringDry.gain, 1 - c * 0.4);
 
-    const bits = Math.round(16 - d ** 0.6 * 10); // reaches audible grit early, and stops short of buzzing
-    if (bits !== this.bits) {
-      this.bits = bits;
-      this.crusher.curve = this.crushCurve(bits);
-    }
+    if (at === undefined) this.setGrit(d);
+    // A curve can't change at an exact time, so the crusher stays as rough as the slider says and is mixed in
+    const crushed = at === undefined ? 1 : d > 0 ? Math.min(1, 2 ** (this.bits - (16 - d ** 0.6 * 10))) : 0;
+    to(this.crushWet.gain, crushed);
+    to(this.crushDry.gain, 1 - crushed);
     to(this.wow.gain, d * 0.0055, 0.3);
     to(this.flutter.gain, d ** 2 * 0.0002, 0.3);
-    to(this.tone.frequency, 20000 * 0.1 ** (d ** 0.8) * 0.25 ** z, 0.1); // Dread swallows the light too
+    to(this.tone.frequency, Math.min(this.tone.frequency.maxValue, 20000 * 0.1 ** (d ** 0.8) * 0.25 ** z), 0.1); // Dread swallows the light too
 
     this.floor = 20 + d * 140;
     this.tension = n;
@@ -173,6 +192,11 @@ export class MoodRack {
     const added = Math.hypot(...effects.filter(db => db > 0));
     const lost = effects.filter(db => db < 0).reduce((sum, db) => sum + db, 0);
     to(this.output.gain, 10 ** (-(added + lost) / 20));
+  }
+
+  /** Leave out the drone, to hear one ring by itself. */
+  muteBed() {
+    this.bed.disconnect();
   }
 
   /** Keep the background sounds going for one more step. `wind` is how wound up Tension is right now
@@ -220,12 +244,12 @@ export class MoodRack {
 
   /** A staircase that rounds amplitude to `bits` levels. */
   private crushCurve(bits: number): Float32Array<ArrayBuffer> {
-    let curve = this.crushCurves.get(bits);
+    let curve = MoodRack.crushCurves.get(bits);
     if (!curve) {
       const samples = 65537, steps = 2 ** bits;
       curve = new Float32Array(samples);
       for (let i = 0; i < samples; i++) curve[i] = Math.round(((i * 2) / (samples - 1) - 1) * steps) / steps;
-      this.crushCurves.set(bits, curve);
+      MoodRack.crushCurves.set(bits, curve);
     }
     return curve;
   }

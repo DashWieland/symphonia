@@ -1,29 +1,14 @@
-import type { DrumStep, DrumTrack, MelodyStep, MelodyTrack, PatternState } from "./types";
+import type { DrumStep, DrumTrack, MelodyStep, MelodyTrack, MoodRing } from "./types";
 import { emptyDrumStep, emptyMelodyStep } from "./presets";
 
-// The circle. Every drum and the melody is a ring with its own number of steps. The clock never
+// The circle. Every drum, the melody and every placed mood is a ring with its own number of steps. The clock never
 // restarts, so rings of different lengths drift apart and come back together (see loopSteps in schedule.ts).
 
-/** Which ring: a drum by its index, or the melody. */
-export type RingId = number | "melody";
-type Ring = DrumTrack | MelodyTrack;
+type Sounding = DrumTrack | MelodyTrack;
+type Ring = Sounding | MoodRing;
 
 export const MIN_RING = 2;
-export const MAX_RING = 16;
-
-export function getRing(pattern: PatternState, id: RingId): Ring {
-  return id === "melody" ? pattern.melodyTrack : pattern.drumTracks[id]!;
-}
-
-/** Change one ring. Returns the same pattern if nothing changed. */
-export function changeRing(pattern: PatternState, id: RingId, change: <R extends Ring>(ring: R) => R): PatternState {
-  const before = getRing(pattern, id);
-  const after = change(before);
-  if (after === before) return pattern;
-  return id === "melody"
-    ? { ...pattern, melodyTrack: after as MelodyTrack }
-    : { ...pattern, drumTracks: pattern.drumTracks.map((track, i) => i === id ? after as DrumTrack : track) };
-}
+const MAX_RING = 16;
 
 /** Turn a ring clockwise by a number of steps. Held notes stay with the note they hold. */
 export function turnRing<R extends Ring>(ring: R, by: number): R {
@@ -37,24 +22,18 @@ export function turnRing<R extends Ring>(ring: R, by: number): R {
 export function resizeRing<R extends Ring>(ring: R, length: number): R {
   const target = Math.max(MIN_RING, Math.min(MAX_RING, length));
   if (target === ring.steps.length) return ring;
-  const all: (DrumStep | MelodyStep)[] = [...ring.steps, ...(ring.spare ?? [])];
-  while (all.length < target) all.push(isMelody(ring) ? emptyMelodyStep() : emptyDrumStep());
+  const all: Ring["steps"][number][] = [...ring.steps, ...(ring.spare ?? [])];
+  while (all.length < target) all.push("placed" in ring ? { active: false, velocity: 1, glitch: 1 } : isMelody(ring) ? emptyMelodyStep() : emptyDrumStep());
   const spare = all.slice(target);
   return { ...ring, steps: all.slice(0, target), spare: spare.length > 0 ? spare : undefined };
 }
 
-/** Double a ring by copying it, which sounds the same until one half is changed. */
-export function doubleRing<R extends Ring>(ring: R): R {
-  if (ring.steps.length * 2 > MAX_RING) return ring;
-  return { ...ring, steps: [...ring.steps, ...ring.steps], spare: undefined };
-}
-
 function isMelody(ring: Ring): ring is MelodyTrack {
-  return "octave" in ring;
+  return "notes" in ring.steps[0]!;
 }
 
 /** Hits or notes on a ring, each with how many steps it lasts. */
-function sounds(ring: Ring): { at: number; length: number }[] {
+function sounds(ring: Sounding): { at: number; length: number }[] {
   const { steps } = ring;
   if (!isMelody(ring)) return steps.flatMap((step, at) => step.active ? [{ at, length: 1 }] : []);
   return ring.steps.flatMap((step, at) => {
@@ -74,18 +53,7 @@ export function heldSteps(steps: MelodyStep[], at: number): number {
   return length;
 }
 
-/** The step holding the note that a tied step continues, or null if it continues nothing. */
-export function tiedTo(steps: MelodyStep[], at: number): MelodyStep | null {
-  if (!steps[at]?.active || !steps[at].tie) return null;
-  for (let back = 1; back < steps.length; back++) {
-    const step = steps[(at - back + steps.length) % steps.length]!;
-    if (!step.active) return null;
-    if (!step.tie) return step;
-  }
-  return null;
-}
-
-export function countSounds(ring: Ring): number {
+export function countSounds(ring: Sounding): number {
   return sounds(ring).length;
 }
 
@@ -98,7 +66,7 @@ export function evenPlaces(count: number, length: number, from = 0): number[] {
  * Spread a ring's hits or notes evenly, keeping their order, loudness and pitch. `count` adds or
  * removes some as well. A ring that is already even stays exactly as it is.
  */
-export function spreadRing<R extends Ring>(ring: R, rootNote: number, count = countSounds(ring)): R {
+export function spreadRing<R extends Sounding>(ring: R, rootNote: number, count = countSounds(ring)): R {
   const length = ring.steps.length;
   const wanted = Math.max(0, Math.min(length, count));
   const before = sounds(ring);
